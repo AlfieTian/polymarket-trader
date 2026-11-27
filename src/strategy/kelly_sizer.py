@@ -9,6 +9,7 @@ Default: 0.25x Kelly (quarter Kelly) for risk management.
 """
 
 import logging
+import math
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -96,6 +97,10 @@ class KellySizer:
         Returns:
             PositionSize with calculated amounts
         """
+        if not all(math.isfinite(v) for v in (p_hat, market_price, bankroll)):
+            raise ValueError("Sizing inputs must be finite")
+        if not 0 <= p_hat <= 1 or not 0 < market_price < 1 or bankroll < 0:
+            raise ValueError("Invalid probability, execution price or bankroll")
         # Calculate full Kelly fraction
         if side == "YES":
             # f* = (p̂ - p) / (1 - p)
@@ -134,8 +139,9 @@ class KellySizer:
         original = position_usdc
 
         # Cap 1: max per-market position
-        if position_usdc > self.max_position_usdc:
-            position_usdc = self.max_position_usdc
+        market_remaining = max(0.0, self.max_position_usdc - self._current_exposure.get(market_id, 0.0))
+        if position_usdc > market_remaining:
+            position_usdc = market_remaining
             capped = True
 
         # Cap 2: remaining portfolio capacity

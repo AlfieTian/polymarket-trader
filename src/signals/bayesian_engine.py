@@ -6,11 +6,22 @@ Reference: QR-PM-2026-0041 §5 — "The trader who updates fastest and most accu
 """
 
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from enum import Enum
+from numbers import Real
 
 import numpy as np
+
+
+def valid_number(value, low=None, high=None) -> bool:
+    """Accept real finite numbers, never bool, strings, null or NaN."""
+    return (isinstance(value, Real) and not isinstance(value, (bool, np.bool_))
+            and math.isfinite(value)
+            and (low is None or value >= low)
+            and (high is None or value <= high))
+
 
 logger = logging.getLogger(__name__)
 
@@ -37,10 +48,13 @@ class Signal:
     metadata: dict = field(default_factory=dict)
 
     def __post_init__(self):
-        # confidence is a 0-1 reliability weight used to temper the likelihood
-        # update; clamp it so an out-of-range value (e.g. an LLM returning 1.5)
-        # cannot over-weight a single signal and corrupt the posterior.
-        self.confidence = min(max(float(self.confidence), 0.0), 1.0)
+        for name in ("confidence", "likelihood_yes", "likelihood_no"):
+            if not valid_number(getattr(self, name), 0, 1):
+                raise ValueError(f"Invalid {name}")
+        if self.likelihood_yes == self.likelihood_no == 0:
+            raise ValueError("Both likelihoods cannot be zero")
+        if not valid_number(self.timestamp, 0):
+            raise ValueError("Invalid timestamp")
 
     @property
     def log_likelihood_ratio(self) -> float:
@@ -60,6 +74,11 @@ class BeliefState:
     n_updates: int = 0
     update_history: list[dict] = field(default_factory=list)
     last_update_ms: float = 0.0  # latency of last update
+    model_prediction: bool = False
+    prediction_timestamp: float = 0.0
+    prediction_expires_at: float = 0.0
+    prediction_confidence: float = 0.0
+    prediction_valid: bool = False
 
     @property
     def p_yes(self) -> float:
@@ -77,7 +96,12 @@ class BeliefState:
 
     @property
     def p_hat(self) -> float:
-        """Alias for p_yes — clamped to [0.05, 0.95] to prevent runaway posteriors."""
+        """Absolute forecasts are not clipped; legacy likelihood beliefs retain their cap.
+
+        This is diagnostic, not a freshness gate: use get_fresh_prediction first.
+        """
+        if self.model_prediction:
+            return self.p_yes
         return float(np.clip(self.p_yes, 0.05, 0.95))
 
 
@@ -99,6 +123,8 @@ class BayesianEngine:
                           Higher = more anchored to market consensus.
             min_observations: Minimum signals before trading is allowed.
         """
+        if not valid_number(prior_weight, 0, 1):
+            raise ValueError("Invalid prior_weight")
         self.prior_weight = prior_weight
         self.min_observations = min_observations
         self._beliefs: dict[str, BeliefState] = {}
@@ -116,6 +142,8 @@ class BayesianEngine:
         Returns:
             Initialized belief state
         """
+        if not valid_number(market_price, 0, 1):
+            raise ValueError("Invalid market_price")
         # Blend market price with uniform prior
         p_prior = self.prior_weight * market_price + (1 - self.prior_weight) * 0.5
         p_prior = np.clip(p_prior, 0.001, 0.999)  # avoid log(0)
@@ -159,6 +187,11 @@ class BayesianEngine:
                 f"No belief initialized for {market_id}. Call init_belief() first."
             )
 
+        signal.__post_init__()  # Revalidate mutable callers.
+        if signal.metadata.get("source") == "llm_analysis":
+            raise ValueError("Absolute LLM probabilities are not likelihoods")
+        if self._beliefs[market_id].model_prediction:
+            raise ValueError("Do not mix likelihood updates with absolute forecasts; reset first")
         t_start = time.perf_counter_ns()
         belief = self._beliefs[market_id]
 
@@ -206,6 +239,67 @@ class BayesianEngine:
             self.update(market_id, signal)
         return self._beliefs[market_id]
 
+    def set_absolute_prediction(
+        self, market_id: str, probability: float, confidence: float,
+        *, timestamp: float, expires_at: float, market_price: float | None = None,
+        model_weight: float = 1.0,
+    ) -> BeliefState:
+        """Replace, NEVER compound an absolute P(YES) forecast.
+
+        Optional linear pooling is model_weight*p + (1-model_weight)*current
+        market_price, not the previous posterior. Confidence gates trading; it
+        is not a likelihood. Invalid input invalidates old model eligibility.
+        Call invalidate_prediction(id) on abstention; call get_fresh_prediction
+        immediately before BOTH model entry and model-driven exits.
+        """
+        self.invalidate_prediction(market_id)
+        now = time.time()
+        if not all((valid_number(probability, 0, 1), valid_number(confidence, 0, 1),
+                    valid_number(model_weight, 0, 1), valid_number(timestamp, 0, now),
+                    valid_number(expires_at, now))):
+            raise ValueError("Invalid or stale absolute prediction")
+        if expires_at <= now or expires_at <= timestamp:
+            raise ValueError("Expired absolute prediction")
+        if market_price is not None and not valid_number(market_price, 0, 1):
+            raise ValueError("Invalid market price")
+        if model_weight < 1 and market_price is None:
+            raise ValueError("Pooling requires current market_price")
+        p = probability if model_weight == 1 else model_weight * probability + (1-model_weight) * market_price
+        belief = self.init_belief(market_id, market_price if market_price is not None else probability)
+        # Endpoints are valid absolute forecasts; log-space needs finite bounds.
+        p = float(np.clip(p, 1e-15, 1-1e-15))
+        belief.log_posterior_yes = float(np.log(p))
+        belief.log_posterior_no = float(np.log1p(-p))
+        belief.model_prediction = True
+        belief.prediction_timestamp = timestamp
+        belief.prediction_expires_at = expires_at
+        belief.prediction_confidence = confidence
+        belief.prediction_valid = confidence > 0
+        belief.n_updates = 1  # one forecast, not independent repeated observations
+        return belief
+
+    def invalidate_prediction(self, market_id: str) -> None:
+        """Fail closed on abstention/failure, without manufacturing a neutral signal."""
+        belief = self._beliefs.get(market_id)
+        if belief is not None:
+            belief.model_prediction = True
+            belief.prediction_valid = False
+            belief.prediction_confidence = 0.0
+
+    def get_fresh_prediction(self, market_id: str, min_confidence: float = 0.5) -> BeliefState | None:
+        """Only eligible model beliefs; get_belief is diagnostic, NOT a trade gate."""
+        belief = self._beliefs.get(market_id)
+        now = time.time()
+        if (not valid_number(min_confidence, 0, 1) or belief is None
+                or not belief.model_prediction or not belief.prediction_valid
+                or not valid_number(belief.prediction_timestamp, 0, now)
+                or not valid_number(belief.prediction_expires_at, now)
+                or belief.prediction_expires_at <= now
+                or not valid_number(belief.prediction_confidence, min_confidence, 1)
+                or not valid_number(belief.p_yes, 0, 1)):
+            return None
+        return belief
+
     def get_belief(self, market_id: str) -> BeliefState | None:
         """Get current belief state for a market."""
         return self._beliefs.get(market_id)
@@ -215,6 +309,8 @@ class BayesianEngine:
         belief = self._beliefs.get(market_id)
         if belief is None:
             return False
+        if belief.model_prediction:
+            return self.get_fresh_prediction(market_id) is not None
         return belief.n_updates >= self.min_observations
 
     def reset(self, market_id: str) -> None:

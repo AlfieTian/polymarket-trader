@@ -11,6 +11,7 @@ Pre-trade and portfolio-level risk controls:
 
 import json
 import logging
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -27,7 +28,7 @@ _RISK_STATE_FILE = Path(__file__).parent.parent.parent / "logs" / "risk_state.js
 _LOSS_WINDOW_DAYS = 7.0
 
 
-def _load_market_realized_losses(window_days: float = _LOSS_WINDOW_DAYS) -> dict[str, float]:
+def _load_market_realized_losses(window_days: float = _LOSS_WINDOW_DAYS, history_file=None) -> dict[str, float]:
     """Read trade_history.json and sum *recent* realized losses per market_id.
 
     Returns dict[market_id, total_loss_usdc] — losses as positive numbers.
@@ -35,10 +36,11 @@ def _load_market_realized_losses(window_days: float = _LOSS_WINDOW_DAYS) -> dict
     (wins are ignored — this is a loss-only re-entry guardrail). Trades with
     no `closed_at` timestamp (pre-dating timestamping) are counted regardless.
     """
-    if not _TRADE_HISTORY_FILE.exists():
+    history_file = Path(history_file) if history_file is not None else _TRADE_HISTORY_FILE
+    if not history_file.exists():
         return {}
     try:
-        trades: list[dict] = json.loads(_TRADE_HISTORY_FILE.read_text())
+        trades: list[dict] = json.loads(history_file.read_text())
         cutoff = time.time() - window_days * 86400
         losses: dict[str, float] = {}
         for t in trades:
@@ -84,7 +86,11 @@ class RiskManager:
         max_daily_loss_usdc: float = 200.0,
         max_market_concentration: float = 0.3,
         max_loss_per_market_usdc: float = 0.0,  # 0 = disabled
+        state_file=None,
+        history_file=None,
     ):
+        self.state_file = Path(state_file) if state_file is not None else _RISK_STATE_FILE
+        self.history_file = Path(history_file) if history_file is not None else _TRADE_HISTORY_FILE
         self.max_position_usdc = max_position_usdc
         self.max_portfolio_usdc = max_portfolio_usdc
         self.max_daily_loss_usdc = max_daily_loss_usdc
@@ -95,6 +101,7 @@ class RiskManager:
         self._daily_pnl: float = 0.0
         self._daily_reset_date: str = ""
         self._halted: bool = False
+        self._state_error = False
         self._load_state()
         self._check_daily_reset()
 
@@ -108,6 +115,8 @@ class RiskManager:
 
     def _check_daily_reset(self) -> None:
         """Reset daily PnL at day boundary."""
+        if self._state_error:
+            return
         today = time.strftime("%Y-%m-%d")
         if today != self._daily_reset_date:
             self._daily_pnl = 0.0
@@ -118,10 +127,10 @@ class RiskManager:
 
     def _load_state(self) -> None:
         """Restore daily risk state so restarts do not clear daily limits."""
-        if not _RISK_STATE_FILE.exists():
+        if not self.state_file.exists():
             return
         try:
-            data = json.loads(_RISK_STATE_FILE.read_text())
+            data = json.loads(self.state_file.read_text())
             self._daily_pnl = float(data.get("daily_pnl", 0.0) or 0.0)
             self._daily_reset_date = str(data.get("daily_reset_date", "") or "")
             self._halted = bool(data.get("halted", False))
@@ -137,12 +146,16 @@ class RiskManager:
                 f"exposure=${self.total_exposure:.2f}"
             )
         except Exception as e:
-            logger.warning(f"Could not restore risk state: {e}")
+            self._halted = True
+            self._state_error = True
+            logger.error(f"Could not restore risk state; entries halted: {e}")
 
     def _save_state(self) -> None:
         """Persist daily risk state so crashes/restarts preserve trading halts."""
+        if self._state_error:
+            return  # Preserve corrupt evidence; require explicit operator recovery.
         try:
-            _RISK_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
             payload = json.dumps(
                 {
                     "daily_pnl": round(self._daily_pnl, 6),
@@ -152,12 +165,14 @@ class RiskManager:
                 },
                 indent=2,
             )
-            tmp_path = _RISK_STATE_FILE.with_suffix(".tmp")
+            tmp_path = self.state_file.with_suffix(".tmp")
             with open(tmp_path, "w", encoding="utf-8") as f:
                 f.write(payload)
-            os.replace(tmp_path, _RISK_STATE_FILE)
+            os.replace(tmp_path, self.state_file)
         except Exception as e:
-            logger.warning(f"Could not save risk state: {e}")
+            self._halted = True
+            self._state_error = True
+            raise RuntimeError("Risk state persistence failed; entries halted") from e
 
     def record_pnl(self, amount: float) -> None:
         """Record realized PnL (positive = profit, negative = loss)."""
@@ -190,6 +205,12 @@ class RiskManager:
         """
         self._check_daily_reset()
 
+        if not math.isfinite(size_usdc) or size_usdc <= 0:
+            return RiskCheckResult(approved=False, reason="Invalid nonfinite/nonpositive order cost")
+        if direction.upper() == "SELL":
+            return RiskCheckResult(approved=True, reason="Risk-reducing exit allowed")
+        if direction.upper() != "BUY":
+            return RiskCheckResult(approved=False, reason="Unknown order direction")
         # Check 1: Trading halt
         if self._halted:
             return RiskCheckResult(
@@ -205,7 +226,7 @@ class RiskManager:
 
         # Check 2: Per-market cumulative loss limit
         if self.max_loss_per_market_usdc > 0:
-            market_losses = _load_market_realized_losses()
+            market_losses = _load_market_realized_losses(history_file=self.history_file)
             cumulative_loss = market_losses.get(market_id, 0.0)
             if cumulative_loss >= self.max_loss_per_market_usdc:
                 return RiskCheckResult(

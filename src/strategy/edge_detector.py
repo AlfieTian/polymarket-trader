@@ -8,6 +8,7 @@ EV = p̂ - p  (where p̂ is our estimate, p is market price)
 """
 
 import logging
+import math
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
@@ -81,6 +82,10 @@ class EdgeDetector:
         Returns:
             TradeOpportunity if edge detected, None otherwise
         """
+        if not all(math.isfinite(v) for v in (p_hat, market_price_yes, confidence, volume_24h)):
+            return None
+        if not 0 <= p_hat <= 1 or not 0 <= confidence <= 1 or math.isnan(time_to_resolution_hours):
+            return None
         # Skip extreme prices (already settled or near-certain markets)
         lo, hi = self.price_bounds
         if market_price_yes <= lo or market_price_yes >= hi:

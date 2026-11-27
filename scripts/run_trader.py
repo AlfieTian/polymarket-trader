@@ -10,6 +10,7 @@ Async loop:
 import asyncio
 import json
 import logging
+import math
 import os
 import signal
 import sys
@@ -24,7 +25,7 @@ from rich.logging import RichHandler
 from rich.table import Table
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-load_dotenv(Path(__file__).parent.parent / ".env")
+
 
 from src.data.news_feed import NewsFeed
 from src.data.polymarket_client import PolymarketClient
@@ -64,6 +65,8 @@ def setup_logging(config: dict) -> None:
     level = getattr(logging, log_config.get("level", "INFO"))
     log_file = log_config.get("file", "logs/trader.log")
     log_path = Path(__file__).parent.parent / log_file
+    if config.get("polymarket", {}).get("dry_run", True):
+        log_path = Path(__file__).parent.parent / "logs" / "dry-run" / Path(log_file).name
     log_path.parent.mkdir(parents=True, exist_ok=True)
     # Rotate at 20 MB, keep 5 backups → max ~100 MB log storage
     file_handler = RotatingFileHandler(log_path, maxBytes=20 * 1024 * 1024, backupCount=5)
@@ -80,6 +83,25 @@ def setup_logging(config: dict) -> None:
 
 class Trader:
     def __init__(self, config: dict):
+        from src.execution.net_reconciliation import StateDirectoryLock
+        directory = Path(config.get("trading", {}).get("state_dir") or
+                         (Path(__file__).parent.parent / "logs"))
+        if config.get("polymarket", {}).get("dry_run", True):
+            directory /= "dry-run"
+        self._state_lock = StateDirectoryLock(directory)
+        try:
+            self._initialize(config)
+        except BaseException:
+            self._state_lock.close()
+            raise
+
+    def close_state_lock(self):
+        """Release only after ALL state writers have stopped; not a stop signal."""
+        lock = getattr(self, '_state_lock', None)
+        if lock is not None:
+            lock.close()
+
+    def _initialize(self, config: dict):
         self.config = config
         pm_cfg = config.get("polymarket", {})
         strat_cfg = config.get("strategy", {})
@@ -88,6 +110,23 @@ class Trader:
         pos_cfg = config.get("position", {})
 
         self.dry_run = pm_cfg.get("dry_run", True)
+        self._state_dir = Path(config.get("trading", {}).get("state_dir") or (Path(__file__).parent.parent / "logs"))
+        if self.dry_run:
+            self._state_dir /= "dry-run"
+        from src.execution.net_reconciliation import recover
+        # Roll forward durable journal BEFORE constructors can reset/write risk.
+        recover(self._state_dir)
+        self._net_task = None
+        self._net_next_attempt = 0.0
+        self._net_cursor_file = self._state_dir / 'net_reconciliation_cursor.json'
+        self._net_last_order_id = (json.loads(self._net_cursor_file.read_text()).get('order_id', '')
+                                   if self._net_cursor_file.exists() else '')
+        self._unreconciled_file = self._state_dir / "unreconciled.json"
+        self._unreconciled = (json.loads(self._unreconciled_file.read_text())
+                              if self._unreconciled_file.exists() else [])
+        self._cycle_balance = 0.0
+        self._valid_predictions = {}
+        self._llm_task = None
 
         self.client = PolymarketClient(dry_run=self.dry_run)
 
@@ -118,6 +157,8 @@ class Trader:
         )
 
         self.risk = RiskManager(
+            state_file=self._state_dir / "risk_state.json",
+            history_file=self._state_dir / "trade_history.json",
             max_position_usdc=strat_cfg.get("max_position_usdc", 100),
             max_portfolio_usdc=strat_cfg.get("max_portfolio_usdc", 1000),
             max_daily_loss_usdc=risk_cfg.get("max_daily_loss_usdc", 200),
@@ -133,9 +174,11 @@ class Trader:
             exit_max_retries=pos_cfg.get("exit_max_retries", 5),
             exit_price_step=pos_cfg.get("exit_price_step", 0.01),
             near_ceiling_price=pos_cfg.get("near_ceiling_price", 0.98),
+            state_file=self._state_dir / "positions_state.json",
         )
 
         self.redeemer = Redeemer(
+            dry_run=self.dry_run,
             private_key=os.getenv("POLYMARKET_PRIVATE_KEY", ""),
             wallet_address=os.getenv("POLYMARKET_WALLET_ADDRESS", ""),
         )
@@ -148,14 +191,14 @@ class Trader:
 
         # ── Force-close cooldown ────────────────────────────────────────────
         # Prevents re-entering a market after force-close; persists across restarts.
-        self._cooldown_file = Path(__file__).parent.parent / "logs" / "force_close_cooldown.json"
+        self._cooldown_file = self._state_dir / "force_close_cooldown.json"
         self._force_close_cooldown: dict[str, float] = self._load_cooldown()
         self._cooldown_hours = pos_cfg.get("force_close_cooldown_hours", 24)
         # ────────────────────────────────────────────────────────────────────
 
         # ── General exit cooldown ───────────────────────────────────────────
         # After ANY close (profit/loss/edge-reversal), block re-entry for N hours.
-        self._exit_cooldown_file = Path(__file__).parent.parent / "logs" / "exit_cooldown.json"
+        self._exit_cooldown_file = self._state_dir / "exit_cooldown.json"
         self._exit_cooldown: dict[str, float] = self._load_exit_cooldown()
         self._exit_cooldown_hours = pos_cfg.get("exit_cooldown_hours", 4)
         # ────────────────────────────────────────────────────────────────────
@@ -166,11 +209,11 @@ class Trader:
         # ────────────────────────────────────────────────────────────────────
 
         # Adaptive strategy
-        self.perf = PerformanceTracker()
+        self.perf = PerformanceTracker(history_file=self._state_dir / "trade_history.json")
         self._strat_cfg = strat_cfg  # live reference for adaptive updates
 
         # ── Pending orders (limit orders awaiting fill) ──────────────────────
-        self._pending_orders_file = Path(__file__).parent.parent / "logs" / "pending_orders.json"
+        self._pending_orders_file = self._state_dir / "pending_orders.json"
         self._pending_orders: list[dict] = self._load_pending_orders()
         self._pending_order_max_age_s = config.get("trading", {}).get("pending_order_max_age_s", 300)  # 5 min default
         # ────────────────────────────────────────────────────────────────────
@@ -246,8 +289,8 @@ class Trader:
         if self._pending_orders_file.exists():
             try:
                 return json.loads(self._pending_orders_file.read_text())
-            except Exception:
-                pass
+            except Exception as exc:
+                raise RuntimeError("Pending order state unreadable") from exc
         return []
 
     def _save_pending_orders(self) -> None:
@@ -255,15 +298,15 @@ class Trader:
 
     @staticmethod
     def _normalize_entry_order(size_usdc: float, entry_price: float, min_shares: float = 5.0) -> tuple[float, float]:
-        """Return the actual order size/cost after minimum-order normalization."""
-        if entry_price <= 0:
+        """Floor to share precision; skip minima that exceed the Kelly budget."""
+        if not all(math.isfinite(v) for v in (size_usdc, entry_price, min_shares)) or not 0 < entry_price < 1 or size_usdc <= 0:
             return 0.0, 0.0
-
-        shares = size_usdc / entry_price if size_usdc > 0 else 0.0
-        if 0 < shares < min_shares:
-            shares = float(min_shares)
-        order_cost = shares * entry_price if shares > 0 else 0.0
-        return shares, order_cost
+        from decimal import Decimal, ROUND_FLOOR
+        shares = float((Decimal(str(size_usdc)) / Decimal(str(entry_price))).quantize(Decimal('0.01'), rounding=ROUND_FLOOR))
+        cost = shares * entry_price
+        if shares < min_shares or cost < 1 or cost > size_usdc + 1e-9:
+            return 0.0, 0.0
+        return shares, cost
 
     def _add_pending_order(self, order_id: str, opp, market, token_id: str, entry_price: float, shares: float) -> None:
         self._pending_orders.append({
@@ -283,169 +326,142 @@ class Trader:
         self._save_pending_orders()
         logger.info(f"📋 Pending order saved: {opp.market_id} {opp.side} order_id={order_id}")
 
+    def _mark_unreconciled(self, kind: str, **details) -> None:
+        event = {"kind": kind, **details}
+        if not any(all(e.get(k) == v for k, v in event.items()) for e in self._unreconciled):
+            self._unreconciled.append({**event, "timestamp": time.time()})
+            _atomic_write_json(self._unreconciled_file, self._unreconciled)
+        logger.error("Trading blocked: unreconciled %s", event)
+
+    def _pending_reserve(self) -> float:
+        return sum(max(0.0, po["size"] - po.get("recorded_filled_size", 0.0))
+                   * (po["entry_price"] + po.get("fee_per_share", 0)) for po in self._pending_orders
+                   if po.get("order_side", "BUY") == "BUY")
+
+    def _apply_order_snapshot(self, po, order) -> bool:
+        """Apply cumulative fills exactly once; never infer a fill from status.
+
+        A write-ahead marker makes an interrupted cross-file accounting update
+        fail closed on restart, rather than replaying an ambiguous fill.
+        """
+        if po.get("applying"):
+            self._mark_unreconciled("interrupted_fill", order_id=po["order_id"])
+            return False
+        total = float(order.filled_size or 0)
+        recorded = float(po.get("recorded_filled_size", 0))
+        if recorded and "recorded_filled_notional" not in po:
+            self._mark_unreconciled("legacy_fill_cursor", order_id=po["order_id"])
+            return False
+        avg = float(order.filled_avg_price or 0)
+        if not math.isfinite(total) or total < recorded or total > po["size"] + 1e-6:
+            self._mark_unreconciled("invalid_fill_cursor", order_id=po["order_id"])
+            return False
+        delta = total - recorded
+        if delta > 1e-8:
+            if not math.isfinite(avg) or not 0 < avg <= 1:
+                self._mark_unreconciled("missing_fill_price", order_id=po["order_id"])
+                return False
+            notional = total * avg
+            incremental = notional - po.get("recorded_filled_notional", 0.0)
+            price = incremental / delta
+            if not 0 < price <= 1:
+                self._mark_unreconciled("invalid_fill_notional", order_id=po["order_id"])
+                return False
+            # A missing-price event can clear ONLY after full confirmed fill evidence.
+            if getattr(order, "fill_evidence", {}).get("confirmed"):
+                self._unreconciled = [e for e in self._unreconciled if not (
+                    e.get("kind") == "missing_fill_price" and e.get("order_id") == po["order_id"])]
+                _atomic_write_json(self._unreconciled_file, self._unreconciled)
+                po["fill_evidence"] = order.fill_evidence
+            po["applying"] = {"size": total, "notional": notional}
+            self._save_pending_orders()
+            if po.get("order_side", "BUY") == "BUY":
+                self.positions.add_position(Position(
+                    market_id=po["market_id"], condition_id=po["condition_id"],
+                    token_id=po["token_id"], side=po["side"], entry_price=price,
+                    size=delta, size_usdc=incremental, p_hat_at_entry=po["p_hat"],
+                    market_price_at_entry=po["market_price"], end_date=po.get("end_date", ""),
+                    event_id=po.get("event_id", "")))
+            else:
+                pos = self.positions.get_position(po["market_id"])
+                if pos is None or delta > pos.size + 1e-6:
+                    self._mark_unreconciled("sell_exceeds_position", order_id=po["order_id"])
+                    return False
+                cost = pos.size_usdc * delta / pos.size
+                pnl = incremental - cost
+                # Gross cashflow is not verified net PnL; fee/basis evidence may be missing.
+                self._mark_unreconciled("net_pnl_unverified", order_id=po["order_id"])
+                self._record_close(ClosedTrade(
+                    market_id=pos.market_id, side=pos.side, entry_price=pos.entry_price,
+                    exit_price=price, size_usdc=cost, realized_pnl=pnl,
+                    realized_pnl_pct=pnl / cost if cost else 0,
+                    exit_reason=po.get("reason", "pending_sell"),
+                    verification="gross_execution_only" if po.get("fill_evidence") else "unverified",
+                    order_id=po["order_id"],
+                    trade_ids=[t["trade_id"] for t in po.get("fill_evidence", {}).get("provenance", {}).get("trades", [])]))
+                pos.size -= delta
+                pos.size_usdc -= cost
+                if pos.size <= 1e-8:
+                    self.positions.close_position(pos.market_id)
+                    self._add_exit_cooldown(pos.market_id)
+                else:
+                    self.positions._save_state()
+            po["recorded_filled_size"] = total
+            po["recorded_filled_notional"] = notional
+            po.pop("applying", None)
+            self._save_pending_orders()
+            self._recently_confirmed_tokens.add(po["token_id"])
+        # FAILED is uncertain (transport failure can follow accepted submission).
+        if order.status == OrderStatus.FAILED:
+            return False
+        if order.status == OrderStatus.FILLED:
+            return total >= po["size"] - 1e-8
+        if order.status == OrderStatus.CANCELLED:
+            if not getattr(order, "fill_quantity_known", False):
+                return False
+            # Query again after a settlement window to collect cancel/fill races.
+            first = po.setdefault("terminal_seen_at", time.time())
+            return time.time() - first >= 60
+        po.pop("terminal_seen_at", None)
+        return False
+
+    def _archive_order(self, po, order) -> None:
+        """Durably retain execution provenance before removing a terminal cursor."""
+        path = self._state_dir / "order_archive.json"
+        archive = json.loads(path.read_text()) if path.exists() else {}
+        if not isinstance(archive, dict):
+            raise RuntimeError("Invalid order archive; refusing to discard pending evidence")
+        archive[po["order_id"]] = {**po, "terminal_status": order.status.value,
+                                   "archived_at": time.time()}
+        _atomic_write_json(path, archive)
+
     def _check_pending_orders(self) -> None:
-        """Check all pending orders for fills; record positions or cancel stale ones."""
-        if not self._pending_orders:
-            # Reset the recently-confirmed token set at start of each cycle
-            self._recently_confirmed_tokens = set()
-            return
-
-        # Track tokens that are newly confirmed in this cycle (for phantom-discovery exclusion)
+        from src.execution.clob_executor import Order
         self._recently_confirmed_tokens = set()
-
-        remaining = []
-        for po in self._pending_orders:
-            age_s = time.time() - po["created_at"]
-            order_id = po["order_id"]
-
-            # Build a minimal Order object to query status
-            from src.execution.clob_executor import Order, OrderStatus as OS
-            order = Order(
-                order_id=order_id,
-                token_id=po["token_id"],
-                side=OrderSide.BUY,
-                price=po["entry_price"],
-                size=po["size"],
-            )
-            order = self.executor.refresh_order_status(order)
-
-            if order.status in (OS.FILLED, OS.PARTIALLY_FILLED) and order.filled_size > 0:
-                avg_price = order.filled_avg_price or po["entry_price"]
-                recorded_filled_size = float(po.get("recorded_filled_size", 0.0) or 0.0)
-                actual_size = max(0.0, order.filled_size - recorded_filled_size)
-                if actual_size < 0.01:
-                    if order.status == OS.PARTIALLY_FILLED:
-                        remaining.append(po)
+        for po in list(self._pending_orders):
+            try:
+                if not po.get("order_id"):
+                    self._mark_unreconciled("submission_unknown", market_id=po["market_id"])
                     continue
-                actual_size_usdc = round(actual_size * avg_price, 4)
-
-                position = Position(
-                    market_id=po["market_id"],
-                    condition_id=po["condition_id"],
-                    token_id=po["token_id"],
-                    side=po["side"],
-                    entry_price=avg_price,
-                    size=actual_size,
-                    size_usdc=actual_size_usdc,
-                    p_hat_at_entry=po["p_hat"],
-                    market_price_at_entry=po["market_price"],
-                    end_date=po.get("end_date", ""),
-                )
-                self.positions.add_position(position)
-                self.risk.record_position(po["market_id"], actual_size_usdc)
-                self.kelly.record_position(po["market_id"], actual_size_usdc)
-                # Mark this token as recently confirmed to prevent phantom-discovery
-                # from adding it again during this reconcile window
-                self._recently_confirmed_tokens.add(po["token_id"])
-
-                fill_type = "fully" if order.status == OS.FILLED else "partially"
-                logger.info(
-                    f"✅ Pending order {fill_type} filled: {po['market_id']} {po['side']} "
-                    f"{actual_size:.2f} shares @ ${avg_price:.3f} (${actual_size_usdc:.2f} USDC)"
-                )
-
-                # If partially filled, keep tracking the remainder
-                if order.status == OS.PARTIALLY_FILLED:
-                    po["size"] = max(0.0, po["size"] - actual_size)
-                    po["recorded_filled_size"] = order.filled_size
-                    remaining.append(po)
-                continue
-
-            if order.status in (OS.CANCELLED, OS.FAILED):
-                logger.warning(f"❌ Pending order {order_id} {po['market_id']}: {order.status.value}, removing")
-                continue
-
-            # Still open — check age
-            if age_s > self._pending_order_max_age_s:
-                # Before cancelling, check if the order partially filled on-chain
-                # (CLOB status can lag behind on-chain settlement).
-                onchain_bal = self.executor._onchain_token_balance(po["token_id"])
-                if onchain_bal != float("inf") and onchain_bal >= 0.01:
-                    # Tokens appeared on-chain — the order DID fill (at least partially).
-                    # Record the position from on-chain truth instead of cancelling.
-                    avg_price = po["entry_price"]
-                    actual_size = onchain_bal
-                    # Subtract any pre-existing position size for this token
-                    existing_pos = self.positions.get_position(po["market_id"])
-                    if existing_pos:
-                        actual_size = onchain_bal - existing_pos.size
-                    if actual_size >= 0.01:
-                        actual_size_usdc = round(actual_size * avg_price, 4)
-                        position = Position(
-                            market_id=po["market_id"],
-                            condition_id=po["condition_id"],
-                            token_id=po["token_id"],
-                            side=po["side"],
-                            entry_price=avg_price,
-                            size=actual_size,
-                            size_usdc=actual_size_usdc,
-                            p_hat_at_entry=po["p_hat"],
-                            market_price_at_entry=po["market_price"],
-                            end_date=po.get("end_date", ""),
-                        )
-                        self.positions.add_position(position)
-                        self.risk.record_position(po["market_id"], actual_size_usdc)
-                        self.kelly.record_position(po["market_id"], actual_size_usdc)
-                        self._recently_confirmed_tokens.add(po["token_id"])
-                        logger.info(
-                            f"✅ Pending order {order_id} {po['market_id']} filled on-chain: "
-                            f"{actual_size:.2f} shares @ ${avg_price:.3f} "
-                            f"(CLOB status lagged, detected via on-chain balance)"
-                        )
-                    else:
-                        logger.info(
-                            f"✅ Pending order {order_id} {po['market_id']} already fully "
-                            f"accounted for via earlier partial fills; cancelling remainder"
-                        )
-                    # Cancel any remaining unfilled portion
-                    self.executor.cancel_order(order_id)
-                    continue
-
-                logger.warning(
-                    f"⏰ Pending order {order_id} {po['market_id']} expired after "
-                    f"{age_s:.0f}s — cancelling"
-                )
-                self.executor.cancel_order(order_id)
-                # Add exit cooldown to prevent immediate re-entry for the same market.
-                self._add_exit_cooldown(po["market_id"])
-                continue
-
-            # Still pending, keep tracking
-            remaining.append(po)
-
-        self._pending_orders = remaining
-        self._save_pending_orders()
+                order = Order(order_id=po["order_id"], token_id=po["token_id"],
+                              side=OrderSide(po.get("order_side", "BUY")),
+                              price=po["entry_price"], size=po["size"])
+                order = self.executor.refresh_order_status(order)
+                done = self._apply_order_snapshot(po, order)
+                if not done and order.is_active and time.time() - po["created_at"] > self._pending_order_max_age_s:
+                    self.executor.cancel_order(order.order_id)
+                    # Cancellation ACK is NOT a final fill report.
+                    order = self.executor.refresh_order_status(order)
+                    done = self._apply_order_snapshot(po, order)
+                if done:
+                    self._archive_order(po, order)
+                    self._pending_orders.remove(po)
+            except Exception:
+                logger.exception("Pending order retained after refresh/accounting failure")
+            self._save_pending_orders()
+        self._resync_portfolio_trackers()
 
     # ── Periodic on-chain reconciliation ─────────────────────────────────
-
-    async def _get_best_bid(self, token_id: str, fallback_price: float) -> float:
-        """Fetch best bid from the CLOB orderbook for a token.
-
-        For exit orders we want to sell INTO the bid side so the order fills
-        immediately, rather than placing a limit sell at the mid/ask price
-        that sits on the book unfilled.
-
-        Falls back to (fallback_price - 2 ticks) if orderbook fetch fails.
-        """
-        try:
-            ob = await self.client.get_orderbook(token_id)
-            if ob.bids:
-                best_bid = ob.best_bid
-                logger.info(
-                    f"📕 Best bid for {token_id[:16]}...: ${best_bid:.4f} "
-                    f"(mid would be ${fallback_price:.4f})"
-                )
-                return best_bid
-        except Exception as e:
-            logger.warning(f"Orderbook fetch failed for {token_id[:16]}...: {e}")
-
-        # Fallback: discount the mid price by 2 ticks to cross the spread
-        discounted = round(fallback_price - 0.02, 4)
-        logger.info(
-            f"📕 Using discounted price for {token_id[:16]}...: "
-            f"${discounted:.4f} (mid=${fallback_price:.4f} - 2 ticks)"
-        )
-        return max(discounted, 0.01)
 
     async def _ensure_position_prices(
         self, prices: dict[str, float], market_map: dict
@@ -488,303 +504,41 @@ class Trader:
             except Exception as e:
                 logger.warning(f"  ⚠️ Price fetch failed for {pos.market_id}: {e}")
 
-    async def _periodic_onchain_reconcile(self) -> None:
-        """Reconcile local positions against on-chain state (runs every N cycles).
+    def _clear_balance_quarantine(self, pos, balance) -> None:
+        if (balance is None or not math.isfinite(balance) or abs(balance - pos.size) > 0.01
+                or any(p["token_id"] == pos.token_id for p in self._pending_orders)):
+            return
+        kinds = {"balance_unavailable", "balance_mismatch", "startup_balance_mismatch", "exit_balance_mismatch"}
+        cleared = [e for e in self._unreconciled if e.get("market_id") == pos.market_id and e.get("kind") in kinds]
+        if cleared:
+            path = self._state_dir / "reconciliation_resolutions.json"
+            records = json.loads(path.read_text()) if path.exists() else []
+            records.append({"events": cleared, "balance": balance, "timestamp": time.time()})
+            _atomic_write_json(path, records)
+            self._unreconciled = [e for e in self._unreconciled if e not in cleared]
+            _atomic_write_json(self._unreconciled_file, self._unreconciled)
 
-        1. Verify existing positions: adjust size or remove if on-chain balance differs.
-        2. Discover phantom positions: tokens held on-chain but missing from local state.
-        """
+    async def _periodic_onchain_reconcile(self) -> None:
         if self.dry_run or not self._wallet_address:
             return
-
-        logger.info("🔗 Periodic on-chain reconciliation start")
-        state_changed = False
-        adjusted = 0
-        removed = 0
-
-        # ── Step 1: Verify existing local positions against on-chain ──
-        for pos in list(self.positions.open_positions):
-            # Check if market has resolved — remove losing positions, redeem winners
-            if pos.condition_id:
-                resolution = await asyncio.to_thread(self.redeemer.is_resolved, pos.condition_id)
-                if resolution is not None:
-                    payout = resolution["payout_yes"] if pos.side == "YES" else resolution["payout_no"]
-                    denominator = resolution.get("denominator", 1) or 1
-                    payout_ratio = payout / denominator
-                    won = payout > 0
-                    logger.warning(
-                        f"🏁 On-chain reconcile: {pos.market_id} RESOLVED — "
-                        f"{pos.side} {'WON' if won else 'LOST'}"
-                    )
-                    if not won:
-                        # Losing position — tokens are worthless, just remove
-                        pnl_loss = -pos.size_usdc
-                        self.positions.close_position(pos.market_id)
-                        self.risk.close_position(pos.market_id)
-                        self.kelly.close_position(pos.market_id)
-                        self.risk.record_pnl(pnl_loss)
-                        self._add_exit_cooldown(pos.market_id)
-                        # ── Record to trade history ──────────────────────
-                        _trade = ClosedTrade(
-                            market_id=pos.market_id,
-                            side=pos.side,
-                            entry_price=pos.entry_price,
-                            exit_price=0.0,
-                            size_usdc=pos.size_usdc,
-                            realized_pnl=round(pnl_loss, 4),
-                            realized_pnl_pct=-1.0,
-                            exit_reason="resolution_reconcile",
-                        )
-                        self._record_close(_trade)
-                        removed += 1
-                        state_changed = True
-                        continue
-                    # Won — check if tokens are already redeemed (balance=0).
-                    # If so, close the position rather than deferring forever.
-                    on_chain_bal = await asyncio.to_thread(
-                        self.redeemer.get_token_balance, pos.token_id
-                    )
-                    if on_chain_bal is None:
-                        logger.warning(
-                            f"⚠️  On-chain reconcile: balance probe failed for "
-                            f"{pos.market_id}, keeping position until a later retry"
-                        )
-                        continue
-                    if on_chain_bal < 1:  # < 1 raw unit ≈ 0 after 1e6 decimals
-                        logger.info(
-                            f"✅ On-chain reconcile: {pos.market_id} WON, "
-                            f"balance=0 — already redeemed, closing position"
-                        )
-                        redeemed_value = pos.size * payout_ratio
-                        pnl_win = redeemed_value - pos.size_usdc
-                        self.risk.record_pnl(pnl_win)
-                        self.positions.close_position(pos.market_id)
-                        self.risk.close_position(pos.market_id)
-                        self.kelly.close_position(pos.market_id)
-                        self._add_exit_cooldown(pos.market_id)
-                        _trade = ClosedTrade(
-                            market_id=pos.market_id,
-                            side=pos.side,
-                            entry_price=pos.entry_price,
-                            exit_price=payout_ratio,
-                            size_usdc=pos.size_usdc,
-                            realized_pnl=round(pnl_win, 4),
-                            realized_pnl_pct=round(pnl_win / pos.size_usdc, 4) if pos.size_usdc else 0,
-                            exit_reason="resolution_reconcile",
-                        )
-                        self._record_close(_trade)
-                        removed += 1
-                        state_changed = True
-                        continue
-                    # Won with tokens still on-chain — leave for _check_redemptions
-                    continue
-
-            actual_balance = await asyncio.to_thread(
-                self.executor._onchain_token_balance, pos.token_id
-            )
-            if actual_balance == float("inf"):
-                continue  # RPC failed, skip
-
-            if actual_balance < 0.01:
-                logger.warning(
-                    f"🧹 On-chain reconcile: removing {pos.market_id} — "
-                    f"no on-chain balance for token {pos.token_id[:16]}..."
-                )
-                # Absence on-chain only tells us the position is gone, not how it exited.
-                # Do not fabricate realized PnL or a synthetic close price here.
-                self.positions.close_position(pos.market_id)
-                self.risk.close_position(pos.market_id)
-                self.kelly.close_position(pos.market_id)
-                self._add_exit_cooldown(pos.market_id)
-                removed += 1
-                state_changed = True
-                continue
-
-            if abs(actual_balance - pos.size) > 0.01:
-                old_size = pos.size
-                old_usdc = pos.size_usdc
-                scale = (actual_balance / pos.size) if pos.size > 0 else 1.0
-                pos.size = round(actual_balance, 6)
-                pos.size_usdc = round(old_usdc * scale, 4)
-                pos.exit_retries = 0
-                pos.exit_price_override = 0.0
-                pos.force_close_failed = False
-                logger.warning(
-                    f"📐 On-chain reconcile: {pos.market_id} shares "
-                    f"{old_size:.4f}→{pos.size:.4f}, "
-                    f"notional ${old_usdc:.2f}→${pos.size_usdc:.2f}"
-                )
-                adjusted += 1
-                state_changed = True
-
-        # ── Step 2: Discover phantom positions via data API ──
-        # Tokens held on-chain but not in local positions_state.json
-        tracked_tokens = {p.token_id for p in self.positions.open_positions}
-        # Also exclude tokens from pending orders (not yet confirmed)
-        pending_tokens = {po.get("token_id", "") for po in self._pending_orders}
-        tracked_tokens |= pending_tokens
-        # CRITICAL: Also exclude tokens that were just added in _check_pending_orders
-        # in this very cycle, to prevent phantom-discovery from double-adding them
-        # during the 30s on-chain settlement window.
-        # Without this, the same on-chain token gets added twice: once as a normal
-        # position from pending order fill, then again as a "phantom" position from
-        # the on-chain discovery scan, causing 2x position size and rapid buy-sell loops.
-        recently_confirmed_tokens = getattr(self, "_recently_confirmed_tokens", set())
-        tracked_tokens |= recently_confirmed_tokens
-
-        try:
-            remote_positions = await self.client.get_wallet_positions(self._wallet_address)
-        except Exception as e:
-            logger.warning(f"Phantom position discovery failed: {e}")
-            remote_positions = []
-
-        phantoms_found = 0
-        # Track market_ids already added as phantoms this cycle.
-        # Prevents accumulation bug: parent markets with multiple CTF conditions
-        # (e.g. market_id="12" with 4 child tokens) would otherwise accumulate
-        # all child tokens into one giant position, vastly exceeding max_position_usdc.
-        phantom_market_ids_this_cycle: set[str] = set()
-
-        for rp in remote_positions:
-            token_id = rp.get("asset", "")
-            if not token_id or token_id in tracked_tokens:
-                continue
-
-            # Verify on-chain balance
-            onchain_size = await asyncio.to_thread(
-                self.executor._onchain_token_balance, token_id
-            )
-            if onchain_size == float("inf") or onchain_size < 0.01:
-                continue
-
-            # Skip resolved markets — losing tokens still have raw balance
-            # on-chain but are worthless; don't add them as phantom positions.
-            condition_id = rp.get("conditionId", "")
-            if condition_id:
-                try:
-                    resolution = await asyncio.to_thread(
-                        self.redeemer.is_resolved, condition_id
-                    )
-                    if resolution is not None:
-                        logger.info(
-                            f"⏭️  Skipping phantom {token_id[:16]}... — "
-                            f"market already resolved"
-                        )
-                        continue
-                except Exception as e:
-                    logger.warning(
-                        f"Resolution check failed for phantom {token_id[:16]}...: {e}"
-                    )
-            market_id = rp.get("market", "") or rp.get("marketId", "") or condition_id
-            side = rp.get("side", "YES").upper()
-            if side not in ("YES", "NO"):
-                side = "YES"
-
-            # Skip if this market is in exit cooldown (recently closed/zombie-cleaned)
-            if self._in_exit_cooldown(market_id):
-                logger.debug(f"⏭️  Skipping phantom {token_id[:16]}... — exit cooldown active")
-                continue
-            # Skip if in force-close cooldown — a force_close_failed market may
-            # still hold tokens on-chain; re-adding it would loop the failing exit.
-            if self._in_cooldown(market_id):
-                logger.debug(f"⏭️  Skipping phantom {token_id[:16]}... — force-close cooldown active")
-                continue
-
-            # Try to get entry price from the API position data
-            avg_price = float(rp.get("avgPrice", 0) or 0)
-            if avg_price <= 0:
-                avg_price = float(rp.get("price", 0) or 0)
-            if avg_price <= 0:
-                # Fallback: estimate from current market price
-                avg_price = 0.50
-
-            size_usdc = round(onchain_size * avg_price, 4)
-
-            # Fetch market metadata by token_id (conditionId filter is broken on Gamma API)
-            end_date = ""
-            if token_id:
-                try:
-                    market_info = await self.client.get_market_by_token(token_id)
-                    if market_info:
-                        market_id = market_info.id or market_id
-                        end_date = market_info.end_date or ""
-                except Exception:
-                    pass
-
-            # Skip phantom positions whose end_date is >48h in the past
-            # (zombie markets — tokens are worthless or already redeemed)
-            if end_date:
-                try:
-                    from datetime import datetime, timezone
-                    end_dt = datetime.fromisoformat(end_date.replace("Z", "+00:00"))
-                    hours_past = (datetime.now(timezone.utc) - end_dt).total_seconds() / 3600
-                    if hours_past > 48:
-                        logger.info(
-                            f"⏭️  Skipping phantom {token_id[:16]}... — "
-                            f"end_date {end_date} is {hours_past:.0f}h in the past (zombie)"
-                        )
-                        continue
-                except Exception:
-                    pass
-
-            # SAFETY: Skip if we already added a phantom for this market_id this cycle.
-            # Multi-outcome/parent markets can have many child tokens all sharing the same
-            # market_id; accumulating them would blow the max_position_usdc limit.
-            if market_id in phantom_market_ids_this_cycle:
-                logger.warning(
-                    f"⏭️  Skipping phantom {token_id[:16]}... — "
-                    f"market {market_id} already added this cycle (multi-token parent market guard)"
-                )
-                continue
-
-            # SAFETY: Cap phantom size_usdc to max_position_usdc for risk tracking.
-            # The actual on-chain size is still recorded in pos.size for correct exit sizing,
-            # but risk/Kelly exposure is capped to avoid portfolio overexposure from legacy tokens.
-            max_pos = self.config.get("strategy", {}).get("max_position_usdc", 5.0)
-            if size_usdc > max_pos:
-                logger.warning(
-                    f"⚠️  Phantom {market_id} size ${size_usdc:.2f} > max ${max_pos:.2f} — "
-                    f"capping tracked USDC to ${max_pos:.2f} (on-chain size={onchain_size:.2f} kept)"
-                )
-                tracked_size_usdc = max_pos
+        for pos in self.positions.open_positions:
+            balance = await asyncio.to_thread(self.executor._onchain_token_balance, pos.token_id)
+            if balance is None or not math.isfinite(balance):
+                self._mark_unreconciled("balance_unavailable", market_id=pos.market_id)
+            elif abs(balance - pos.size) > 0.01:
+                self._mark_unreconciled("balance_mismatch", market_id=pos.market_id,
+                                        token_id=pos.token_id, expected=pos.size, observed=balance)
             else:
-                tracked_size_usdc = size_usdc
-
-            position = Position(
-                market_id=market_id,
-                condition_id=condition_id,
-                token_id=token_id,
-                side=side,
-                entry_price=avg_price,
-                size=round(onchain_size, 6),
-                size_usdc=size_usdc,
-                p_hat_at_entry=avg_price,
-                market_price_at_entry=avg_price,
-                end_date=end_date,
-            )
-            self.positions.add_position(position)
-            self.risk.record_position(market_id, tracked_size_usdc)
-            self.kelly.record_position(market_id, tracked_size_usdc)
-            phantom_market_ids_this_cycle.add(market_id)
-            phantoms_found += 1
-            state_changed = True
-
-            logger.warning(
-                f"👻 Phantom position discovered: {market_id} {side} "
-                f"{onchain_size:.2f} shares @ ~${avg_price:.3f} "
-                f"(${size_usdc:.2f} USDC) — added to local state"
-            )
-
-        if state_changed:
-            self.positions._save_state()
-            self._resync_portfolio_trackers()
-
-        logger.info(
-            f"🔗 On-chain reconcile done: adjusted={adjusted}, removed={removed}, "
-            f"phantoms={phantoms_found}, open={len(self.positions.open_positions)}"
-        )
-
-    # ────────────────────────────────────────────────────────────────────────
+                self._clear_balance_quarantine(pos, balance)
+        try:
+            remote = await self.client.get_wallet_positions(self._wallet_address)
+            tracked = {p.token_id for p in self.positions.open_positions}
+            tracked |= {p["token_id"] for p in self._pending_orders}
+            for item in remote:
+                if item.get("asset") not in tracked:
+                    self._mark_unreconciled("untracked_wallet_position", token_id=item.get("asset"))
+        except Exception:
+            self._mark_unreconciled("wallet_inventory_unavailable")
 
     def _resync_portfolio_trackers(self) -> None:
         """Rebuild in-memory exposure trackers from persisted open positions."""
@@ -795,15 +549,14 @@ class Trader:
             logger.info(
                 f"🔄 Syncing {len(restored)} persisted positions → RiskManager & KellySizer"
             )
-        # Cap each position's tracked exposure to max_position_usdc. Phantom /
-        # legacy positions can exceed it on-chain; pos.size keeps the true share
-        # count for exit sizing, but risk & Kelly exposure must stay capped
-        # (otherwise this resync silently undoes the phantom-discovery cap).
-        max_pos = self.config.get("strategy", {}).get("max_position_usdc", 5.0)
         for pos in restored:
-            tracked = min(pos.size_usdc, max_pos)
-            self.risk.record_position(pos.market_id, tracked)
-            self.kelly.record_position(pos.market_id, tracked)
+            self.risk.record_position(pos.market_id, pos.size_usdc)
+            self.kelly.record_position(pos.market_id, pos.size_usdc)
+        for po in self._pending_orders:
+            if po.get("order_side", "BUY") == "BUY":
+                reserved = max(0, po["size"] - po.get("recorded_filled_size", 0)) * (po["entry_price"] + po.get("fee_per_share", 0))
+                self.risk.record_position(po["market_id"], reserved)
+                self.kelly.record_position(po["market_id"], reserved)
 
     def _set_portfolio_exposure(self, market_id: str, size_usdc: float) -> None:
         """Keep RiskManager and KellySizer aligned with the current position size."""
@@ -811,758 +564,392 @@ class Trader:
         self.kelly.set_position(market_id, size_usdc)
 
     def _reconcile_startup_state(self) -> None:
-        """Clean up crash leftovers before trading resumes.
-
-        Reconciliation steps:
-        0. Remove zombie positions whose end_date has long passed.
-        1. Cancel remote live orders left behind by a crashed process.
-        2. Sync CLOB collateral balances.
-        3. Reconcile persisted positions against on-chain token balances.
-        4. Rebuild in-memory risk/Kelly exposure from the reconciled state.
-        """
-        logger.info("🩺 Startup reconciliation begin")
-
-        # ── Step 0: Remove zombie positions (end_date far in the past) ────
-        # Markets whose resolution date is >48h in the past are almost certainly
-        # resolved.  Keeping them causes token-collision bugs when the same token
-        # ID is reused by a newer market (Polymarket reuses CTF token IDs across
-        # markets/conditions).
-        from datetime import datetime, timezone
-        now = datetime.now(timezone.utc)
-        for pos in list(self.positions.open_positions):
-            if pos.end_date:
-                try:
-                    end_dt = datetime.fromisoformat(pos.end_date.replace("Z", "+00:00"))
-                    hours_past = (now - end_dt).total_seconds() / 3600
-                    if hours_past > 48:
-                        logger.warning(
-                            f"🧟 Removing zombie position {pos.market_id} — "
-                            f"end_date {pos.end_date} is {hours_past:.0f}h in the past"
-                        )
-                        self.positions.close_position(pos.market_id)
-                        self._add_exit_cooldown(pos.market_id)
-                except Exception:
-                    pass
-
-        # Check any pending orders from last session before cancelling
-        if self._pending_orders:
-            logger.info(f"📋 Checking {len(self._pending_orders)} pending order(s) from last session")
-            self._check_pending_orders()
-
-        cancelled_orders = self.executor.cancel_all_live_orders()
-        if cancelled_orders:
-            logger.warning(
-                f"🧹 Startup reconciliation cancelled {cancelled_orders} live remote order(s)"
-            )
-
-        if self.dry_run:
-            self._resync_portfolio_trackers()
-            logger.info("🩺 Startup reconciliation complete (dry run)")
-            return
-
-        self.executor._sync_clob_balance()
-
-        adjusted = 0
-        removed = 0
-        state_changed = False
-        for pos in list(self.positions.open_positions):
-            # Check if market already resolved — clean up immediately
-            if pos.condition_id:
-                try:
-                    resolution = self.redeemer.is_resolved(pos.condition_id)
-                    if resolution is not None:
-                        payout = resolution["payout_yes"] if pos.side == "YES" else resolution["payout_no"]
-                        denominator = resolution.get("denominator", 1) or 1
-                        payout_ratio = payout / denominator
-                        won = payout > 0
-                        logger.warning(
-                            f"🏁 Startup: {pos.market_id} RESOLVED — "
-                            f"{pos.side} {'WON' if won else 'LOST'}, removing from local state"
-                        )
-                        if won:
-                            # Check on-chain balance: if tokens remain, leave
-                            # for _check_redemptions instead of orphaning them.
-                            on_chain_bal = self.redeemer.get_token_balance(pos.token_id)
-                            if on_chain_bal is None or on_chain_bal > 0:
-                                logger.info(
-                                    f"  ↳ tokens still on-chain (bal={on_chain_bal}), "
-                                    f"keeping for redemption"
-                                )
-                                continue
-                            # Already redeemed — record face-value PnL
-                            redeemed_value = pos.size * payout_ratio
-                            pnl = redeemed_value - pos.size_usdc
-                            self.risk.record_pnl(pnl)
-                        else:
-                            pnl = -pos.size_usdc
-                            self.risk.record_pnl(pnl)
-                        self.positions.close_position(pos.market_id)
-                        self.risk.close_position(pos.market_id)
-                        self.kelly.close_position(pos.market_id)
-                        self._add_exit_cooldown(pos.market_id)
-                        removed += 1
-                        state_changed = True
-                        continue
-                except Exception as e:
-                    logger.debug(f"Resolution check failed for {pos.market_id}: {e}")
-
-            actual_balance = self.executor._onchain_token_balance(pos.token_id)
-            if actual_balance == float("inf"):
-                logger.warning(
-                    f"Startup reconciliation skipped balance check for {pos.market_id} "
-                    f"(RPC unavailable)"
-                )
-                continue
-
-            if actual_balance < 0.01:
-                logger.warning(
-                    f"🧹 Removing stale local position {pos.market_id}: "
-                    f"no on-chain balance for token {pos.token_id[:16]}..."
-                )
-                self.positions.close_position(pos.market_id)
-                self._add_exit_cooldown(pos.market_id)
-                removed += 1
-                state_changed = True
-                continue
-
-            if abs(actual_balance - pos.size) > 0.01:
-                old_size = pos.size
-                old_usdc = pos.size_usdc
-                scale = (actual_balance / pos.size) if pos.size > 0 else 1.0
-                pos.size = round(actual_balance, 6)
-                pos.size_usdc = round(old_usdc * scale, 4)
-                pos.exit_retries = 0
-                pos.exit_price_override = 0.0
-                pos.force_close_failed = False
-                logger.warning(
-                    f"📐 Reconciled {pos.market_id}: shares {old_size:.4f}→{pos.size:.4f}, "
-                    f"notional ${old_usdc:.2f}→${pos.size_usdc:.2f}"
-                )
-                adjusted += 1
-                state_changed = True
-
-        if state_changed:
-            self.positions._save_state()
-
+        self._check_pending_orders()
+        # Never delete positions just because their date passed or balance vanished.
+        if not self.dry_run:
+            known = {po.get("order_id") for po in self._pending_orders}
+            try:
+                for remote in self.executor.get_live_orders():
+                    oid = remote.get("id") or remote.get("orderID") or remote.get("order_id")
+                    if oid not in known:
+                        self._mark_unreconciled("untracked_remote_order", order_id=oid)
+            except Exception:
+                self._mark_unreconciled("remote_order_inventory_unavailable")
+            for pos in self.positions.open_positions:
+                balance = self.executor._onchain_token_balance(pos.token_id)
+                if balance is None or not math.isfinite(balance) or abs(balance - pos.size) > 0.01:
+                    self._mark_unreconciled("startup_balance_mismatch", market_id=pos.market_id)
         self._resync_portfolio_trackers()
-        logger.info(
-            f"🩺 Startup reconciliation complete: adjusted={adjusted}, removed={removed}, "
-            f"open_positions={len(self.positions.open_positions)}"
-        )
+
+    def _fresh_prediction(self, market):
+        analysis = getattr(self.news_feed, "_llm_cache", {}).get(market.id)
+        if analysis is None:
+            return None
+        try:
+            ttl = min(float(getattr(self.news_feed, "_cache_ttl", 1800)),
+                      float(self.config.get("bayesian", {}).get("max_prediction_age_s", 1800)))
+            age = time.time() - float(analysis.timestamp)
+            p = float(analysis.estimated_probability)
+            confidence = float(analysis.confidence)
+            if not (0 <= age <= ttl and 0 < p < 1 and self._min_llm_confidence <= confidence <= 1):
+                return None
+            if getattr(analysis, "valid", True) is False:
+                return None
+            if hasattr(analysis, "is_fresh") and not analysis.is_fresh(self._min_llm_confidence):
+                return None
+            if getattr(analysis, "market_id", market.id) != market.id:
+                return None
+            weight = float(self.config.get("bayesian", {}).get("prior_weight", 0.95))
+            if not 0 <= weight <= 1:
+                return None
+            # Replacement mixture with CURRENT market prior. No repeated
+            # likelihood accumulation from the same cached LLM probability.
+            return weight * market.yes_price + (1 - weight) * p, confidence
+        except (ValueError, TypeError, AttributeError):
+            return None
+
+    async def _refresh_predictions(self, markets):
+        semaphore = asyncio.Semaphore(4)
+        async def fetch(market):
+            async with semaphore:
+                try:
+                    analysis = await asyncio.wait_for(self.news_feed.get_prediction(market), timeout=20)
+                    if analysis is None:
+                        self.news_feed._llm_cache.pop(market.id, None)
+                except (Exception, asyncio.CancelledError):
+                    self.news_feed._llm_cache.pop(market.id, None)
+                    logger.warning("Prediction unavailable for %s", market.id)
+        await asyncio.gather(*(fetch(m) for m in markets))
+
+    async def _available_balance(self) -> float:
+        if self.dry_run:
+            return max(0, float(self.config.get("trading", {}).get("dry_run_bankroll", 1000))
+                       - self.positions.total_exposure_usdc)
+        try:
+            value = await asyncio.to_thread(self.executor._onchain_usdc_balance, fail_closed=True)
+            if value is None or not math.isfinite(value) or value < 0:
+                return 0.0
+            return value
+        except Exception:
+            return 0.0
+
+    def _reload_net_accounting(self):
+        self.perf._load()
+        self.risk._load_state()
+        self._unreconciled = json.loads(self._unreconciled_file.read_text())
+
+    def _poll_net_reconciliation(self):
+        """Network worker only produces evidence; all writes at cycle boundary.
+
+        At most one read-only worker and one attempt per five minutes. A hung
+        worker is never replaced with another thread. Dry-run creates none.
+        """
+        if getattr(self, 'dry_run', True):
+            return
+        from src.execution.net_reconciliation import collect, commit, read_state, recover, JOURNAL
+        if (self._state_dir / JOURNAL).exists():
+            recover(self._state_dir)
+            self._reload_net_accounting()
+        task = getattr(self, '_net_task', None)
+        if task is not None:
+            if not task.done():
+                return
+            self._net_task = None
+            try:
+                result = task.result()
+            except Exception:
+                logger.warning('Net reconciliation deferred: incomplete/ambiguous evidence or read failure')
+                result = None
+            if result:
+                self._net_last_order_id = result['order_id']
+                # Persist rotation and safe reason even when accounting stays quarantined.
+                _atomic_write_json(self._state_dir / 'net_reconciliation_cursor.json',
+                                   {k: result[k] for k in ('order_id', 'reason')})
+                logger.info('Net reconciliation result: %s', result['reason'])
+            if result and result['proposal']:
+                before, after, evidence = result['proposal']
+                # Never clear a pre-existing risk halt. Enforce loss threshold in
+                # the SAME durable journal as the PnL update and quarantine.
+                risk = after['risk_state.json']
+                if risk.get('daily_pnl', 0) <= -self.risk.max_daily_loss_usdc:
+                    risk['halted'] = True
+                if commit(self._state_dir, before, after, evidence):
+                    self._reload_net_accounting()
+                    logger.info('Single-lot collateral net reconciliation committed')
+        if time.monotonic() < getattr(self, '_net_next_attempt', 0):
+            return
+        if not any(e.get('kind') == 'net_pnl_unverified' for e in self._unreconciled):
+            return
+        self._net_next_attempt = time.monotonic() + 300
+        credentials = {key: getattr(self.executor, key, '') for key in
+                       ('private_key', 'api_key', 'api_secret', 'api_passphrase')}
+        if not all(credentials.values()) or not self._wallet_address:
+            return
+        snapshot = read_state(self._state_dir)
+        self._net_task = asyncio.create_task(asyncio.to_thread(
+            collect, snapshot, self._wallet_address, credentials,
+            getattr(self, '_net_last_order_id', '')))
 
     async def run_cycle(self) -> None:
-        t0 = time.perf_counter()
-
-        # Advance the cycle counter up front so the redeem/reconcile schedules
-        # below stay on cadence even if an earlier step raises mid-cycle.
+        self._poll_net_reconciliation()
+        # Calendar rollover must run even when no signal reaches validate_trade.
+        self.risk._check_daily_reset()
         self._cycle_count += 1
-
-        # ─── 0. Check pending orders from previous cycles ─────
-        # _check_pending_orders is synchronous and does blocking CLOB + Web3
-        # I/O (order-status refresh, on-chain balance probes), so run it off
-        # the event loop to avoid stalling the whole cycle.
         await asyncio.to_thread(self._check_pending_orders)
-
-        # ─── 1. Fetch markets ─────────────────────────────────
-        markets = await self.client.get_markets(limit=100, min_volume=1000)
+        # Discovery is bounded; failures still permit per-position fast-path pricing.
+        try:
+            markets = await asyncio.wait_for(self.client.get_markets(limit=100, min_volume=1000), timeout=10)
+        except Exception:
+            markets = []
+        market_map = {m.id: m for m in markets}
+        prices = {m.id: m.yes_price for m in markets}
+        try:
+            await asyncio.wait_for(self._ensure_position_prices(prices, market_map), timeout=10)
+        except asyncio.TimeoutError:
+            logger.warning("Position price refresh timed out")
+        for sig in self.positions.check_exits(prices, {}, skip_edge_reversal=True):
+            await self._execute_exit(sig.position, sig.current_price, market_map, sig.reason.value)
 
         tradeable = [m for m in markets if 0.10 <= m.yes_price <= 0.90]
-        logger.info(f"📊 {len(markets)} markets → {len(tradeable)} tradeable (10-90%)")
-
-        # ─── 2. Update beliefs + detect edges ─────────────────
-        market_map = {m.id: m for m in tradeable}
-
-        # Init beliefs for new markets
-        for market in tradeable:
-            if self.bayesian.get_belief(market.id) is None:
-                self.bayesian.init_belief(market.id, market.yes_price)
-
-        # ─── Fast path: check exits with current prices BEFORE LLM ──
-        # Stops/TPs use price alone — no need to wait for LLM signals.
-        # Use ALL fetched markets (not just tradeable) so positions in markets
-        # that moved outside 10-90% range (e.g. near resolution) still get exit checks.
-        current_prices_fast = {m.id: m.yes_price for m in markets}
-        current_p_hats_fast = {
-            m.id: (self.bayesian.get_belief(m.id).p_hat
-                   if self.bayesian.get_belief(m.id) else m.yes_price)
-            for m in tradeable
-        }
-
-        # Ensure all open positions have current prices — fetch individually
-        # for any position whose market wasn't in the discovery results
-        # (e.g. low volume, fell out of top 100). Without this, exits never trigger.
-        await self._ensure_position_prices(current_prices_fast, market_map)
-
-        for exit_sig in self.positions.check_exits(
-            current_prices_fast, current_p_hats_fast, skip_edge_reversal=True
-        ):
-            await self._execute_exit(
-                exit_sig.position, exit_sig.current_price, market_map, exit_sig.reason.value
-            )
-
-        # Parallel LLM/news fetch for all markets
-        all_signals = await asyncio.gather(
-            *[self.news_feed.get_llm_signals(m) for m in tradeable],
-            return_exceptions=True,
-        )
-
+        # At most ONE background prediction batch; it cannot hold up fast exits.
+        # No awaiting the LLM batch here and no unbounded queue across cycles.
+        if self._llm_task is None or self._llm_task.done():
+            if self._llm_task is not None and not self._llm_task.cancelled():
+                self._llm_task.exception()
+            self._llm_task = asyncio.create_task(self._refresh_predictions(tradeable))
+        self._valid_predictions = {}
         scan_data = []
-        for market, news_signals in zip(tradeable, all_signals):
-            if isinstance(news_signals, Exception):
-                logger.warning(f"LLM fetch error for {market.id}: {news_signals}")
-                news_signals = []
-            if news_signals:
-                self.bayesian.batch_update(market.id, news_signals)
-                logger.info(f"   🧠 {market.id}: {len(news_signals)} LLM signals applied")
+        for market in tradeable:
+            prediction = self._fresh_prediction(market)
+            if prediction is None:
+                continue
+            self._valid_predictions[market.id] = prediction
+            p_hat, confidence = prediction
+            try:
+                end = datetime.fromisoformat(market.end_date.replace("Z", "+00:00"))
+                hours = (end - datetime.now(timezone.utc)).total_seconds() / 3600
+            except (ValueError, TypeError, AttributeError):
+                continue
+            scan_data.append(dict(market_id=market.id, question=market.question,
+                                  p_hat=p_hat, market_price_yes=market.yes_price,
+                                  volume_24h=market.volume_24h, confidence=confidence,
+                                  time_to_resolution_hours=hours))
+        predictions = {mid: pred[0] for mid, pred in self._valid_predictions.items()}
+        for sig in self.positions.check_exits(prices, predictions):
+            await self._execute_exit(sig.position, sig.current_price, market_map, sig.reason.value)
 
-            belief = self.bayesian.get_belief(market.id)
-
-            # Calculate time to resolution from end_date (prevents entries near expiry)
-            hours_to_resolution = float("inf")
-            if market.end_date:
-                try:
-                    end_dt = datetime.fromisoformat(market.end_date.replace("Z", "+00:00"))
-                    hours_to_resolution = max(0.0, (end_dt - datetime.now(timezone.utc)).total_seconds() / 3600)
-                except Exception:
-                    pass
-
-            scan_data.append({
-                "market_id": market.id,
-                "question": market.question,
-                "p_hat": belief.p_hat if belief else market.yes_price,
-                "market_price_yes": market.yes_price,
-                "volume_24h": market.volume_24h,
-                "confidence": 1.0,
-                "time_to_resolution_hours": hours_to_resolution,
-            })
-
-        # ─── 3. Edge-reversal exits (after LLM update) ───────
-        # Same as above: use all markets so out-of-range positions still get exits.
-        current_prices = {m.id: m.yes_price for m in markets}
-        current_p_hats = {d["market_id"]: d["p_hat"] for d in scan_data}
-        # Re-use already-fetched position prices from fast path (market_map already populated)
-        await self._ensure_position_prices(current_prices, market_map)
-        for exit_sig in self.positions.check_exits(current_prices, current_p_hats):
-            pos = exit_sig.position
-            await self._execute_exit(pos, exit_sig.current_price, market_map, exit_sig.reason.value)
-
-        # ─── 4. Find new opportunities ─────────────────────────
-        opportunities = self.edge_detector.scan_markets(scan_data)
-
-        if not opportunities:
-            logger.info("😴 No edge this cycle")
-        else:
-            # Build set of markets with pending buy orders to prevent duplicate entries
-            pending_market_ids = {po["market_id"] for po in self._pending_orders}
-
-            for opp in opportunities:
-                # Skip if already have a position in this market
-                if self.positions.get_position(opp.market_id):
+        self._cycle_balance = await self._available_balance()  # one RPC per cycle
+        if not self._entries_blocked():
+            for opp in self.edge_detector.scan_markets(scan_data):
+                if self._entries_blocked():
+                    break
+                if (self.positions.get_position(opp.market_id)
+                        or any(po["market_id"] == opp.market_id for po in self._pending_orders)
+                        or self._in_cooldown(opp.market_id) or self._in_exit_cooldown(opp.market_id)):
                     continue
-
-                # Skip if a buy order is already pending for this market
-                if opp.market_id in pending_market_ids:
-                    logger.debug(f"⏳ {opp.market_id} skipped — pending buy order exists")
-                    continue
-
-                # Skip if market is in force-close cooldown
-                if self._in_cooldown(opp.market_id):
-                    logger.debug(f"⏳ {opp.market_id} skipped — force-close cooldown active")
-                    continue
-
-                # Skip if market is in general exit cooldown (any recent close)
-                if self._in_exit_cooldown(opp.market_id):
-                    logger.debug(f"⏳ {opp.market_id} skipped — exit cooldown active ({self._exit_cooldown_hours}h)")
-                    continue
-
-                if not self.bayesian.is_tradeable(opp.market_id):
-                    continue
-
-                # Skip if LLM confidence is too low (avoid default-p̂ bets).
-                # Use a RECENT window (last 5 signals) rather than all-time average —
-                # the all-time average permanently dilutes as low-confidence signals
-                # accumulate over many cycles, permanently blocking valid opportunities.
-                belief = self.bayesian.get_belief(opp.market_id)
-                if belief and belief.update_history:
-                    recent_signals = belief.update_history[-5:]  # last 5 signals only
-                    avg_conf = sum(s.get("confidence", 0) for s in recent_signals) / len(recent_signals)
-                else:
-                    avg_conf = 0.0
-                if avg_conf < self._min_llm_confidence:
-                    logger.info(
-                        f"⏭️  {opp.market_id} skipped — recent LLM confidence {avg_conf:.2f} "
-                        f"< min {self._min_llm_confidence:.2f}"
-                    )
-                    continue
-                logger.info(
-                    f"✅ {opp.market_id} {opp.side} approved — edge={opp.edge:+.3f} "
-                    f"p̂={opp.p_hat:.3f} recent_conf={avg_conf:.2f}"
-                )
-
-                # Kelly sizing — KellySizer's formulas use the YES price for
-                # both sides. EdgeDetector normalised opp.market_price to the
-                # entry side, so recover the YES price for NO opportunities.
-                bankroll = self.kelly.remaining_capacity
-                yes_price = opp.market_price if opp.side == "YES" else (1.0 - opp.market_price)
-                pos_size = self.kelly.calculate(
-                    market_id=opp.market_id,
-                    side=opp.side,
-                    p_hat=opp.p_hat,
-                    market_price=yes_price,
-                    bankroll=bankroll,
-                )
-                if pos_size.position_usdc <= 0:
-                    continue
-
-                entry_price_est = opp.market_price  # EdgeDetector already normalised to entry side
-                if entry_price_est >= self.positions.near_ceiling_price:
-                    logger.info(
-                        f"⏭️  {opp.market_id} {opp.side} skipped: entry price "
-                        f"{entry_price_est:.2f} >= near-ceiling {self.positions.near_ceiling_price:.2f} "
-                        f"(upside too small to justify entry)"
-                    )
-                    continue
-
-                normalized_shares, normalized_cost = self._normalize_entry_order(
-                    pos_size.position_usdc, entry_price_est
-                )
-                if normalized_shares <= 0:
-                    continue
-
-                remaining = self.kelly.remaining_capacity
-                if normalized_cost > remaining:
-                    logger.info(
-                        f"⏭️  Skipping {opp.market_id} {opp.side}: "
-                        f"actual entry cost ${normalized_cost:.2f} > remaining capacity "
-                        f"${remaining:.2f}"
-                    )
-                    continue
-
-                # Risk check
-                risk_check = self.risk.validate_trade(opp.market_id, normalized_cost)
-                if not risk_check.approved:
-                    logger.warning(f"❌ Risk rejected {opp.market_id}: {risk_check.reason}")
-                    continue
-
-                if not self.dry_run:
-                    onchain_balance = await asyncio.to_thread(
-                        self.executor._onchain_usdc_balance, fail_closed=False
-                    )
-                    if onchain_balance is None:
-                        logger.warning(
-                            f"⚠️  On-chain balance pre-check unavailable for {opp.market_id} "
-                            f"(continuing to executor checks)"
-                        )
-                    elif onchain_balance < normalized_cost:
-                        logger.info(
-                            f"⏭️  {opp.market_id} skipped: on-chain balance ${onchain_balance:.2f} "
-                            f"< order cost ${normalized_cost:.2f}"
-                        )
-                        continue
-
-                # Execute entry
-                await self._execute_entry(opp, normalized_cost, market_map)
-
-        # ─── 5. Portfolio summary ──────────────────────────────
-        summary = self.positions.summary()
-        if summary["open_positions"] > 0:
-            logger.info(
-                f"📂 Portfolio: {summary['open_positions']} positions, "
-                f"${summary['total_exposure_usdc']:.2f} exposure"
-            )
-
-        # ─── 6. Auto-redeem resolved positions ──────────────
-        if self._cycle_count % self._redeem_interval_cycles == 0:
+                bankroll = min(self.kelly.remaining_capacity,
+                               max(0, self._cycle_balance - self._pending_reserve()))
+                size = self.kelly.calculate(
+                    market_id=opp.market_id, side=opp.side, p_hat=opp.p_hat,
+                    market_price=market_map[opp.market_id].yes_price, bankroll=bankroll)
+                if size.position_usdc > 0:
+                    await self._execute_entry(opp, size.position_usdc, market_map)
+        if not self.dry_run and self._cycle_count % self._redeem_interval_cycles == 0:
             await self._check_redemptions()
-            # After possible redemption, resync CLOB balance so freed
-            # pUSD collateral is visible for the next entry attempt.
-            await asyncio.to_thread(self.executor._sync_clob_balance)
-
-        # ─── 7. Periodic on-chain position reconciliation ────
-        if self._cycle_count % self._reconcile_interval_cycles == 0:
+        if not self.dry_run and self._cycle_count % self._reconcile_interval_cycles == 0:
             await self._periodic_onchain_reconcile()
 
-        elapsed = time.perf_counter() - t0
-        logger.info(f"⏱️ Cycle in {elapsed:.2f}s")
+    def _entries_blocked(self) -> bool:
+        return (not self._running or bool(self._unreconciled)
+                or not self.config.get("trading", {}).get("allow_new_entries", True)
+                or (self._state_dir / "STOP").exists()
+                or (Path(__file__).parent.parent / "STOP").exists())
+
+    @staticmethod
+    def _event_key(market) -> str:
+        # Until discovery carries event metadata, unknown events share one cap.
+        return str(getattr(market, "event_id", "") or "unknown-event")
+
+    def _event_exposure(self, key: str) -> float:
+        total = sum(p.size_usdc for p in self.positions.open_positions
+                    if (p.event_id or "unknown-event") == key)
+        return total + sum(max(0, p["size"] - p.get("recorded_filled_size", 0)) * (p["entry_price"] + p.get("fee_per_share", 0))
+                           for p in self._pending_orders
+                           if p.get("order_side", "BUY") == "BUY"
+                           and (p.get("event_id") or "unknown-event") == key)
+
+    async def _submit_tracked_order(self, po: dict) -> None:
+        if not self._running:
+            return
+        # Reject invalid/minimum-size orders BEFORE persisting a submission intent.
+        # A purely local rejection must not become an orphan pending order.
+        try:
+            spec = await asyncio.to_thread(self.executor.prepare_order,
+                po["token_id"], OrderSide(po["order_side"]), po["entry_price"],
+                po["size"], po["condition_id"])
+            if isinstance(spec, dict):
+                if spec["size"] > po["size"] + 1e-9:
+                    raise ValueError("Preflight enlarged order")
+                po.update(entry_price=spec["price"], size=spec["size"])
+        except ValueError as exc:
+            logger.warning("Order preflight rejected before submission: %s", exc)
+            return
+        if not self._running:
+            return
+        # Persist intent before any submission. An ambiguous failure is retained
+        # and blocks re-entry; never silently retry a potentially accepted order.
+        po.update(order_id="", created_at=time.time(), recorded_filled_size=0.0,
+                  recorded_filled_notional=0.0)
+        self._pending_orders.append(po)
+        self._save_pending_orders()
+        self._resync_portfolio_trackers()
+        try:
+            order = await asyncio.to_thread(
+                self.executor.place_order, token_id=po["token_id"],
+                side=OrderSide(po["order_side"]), price=po["entry_price"],
+                size=po["size"], condition_id=po["condition_id"])
+            if (order.status == OrderStatus.FAILED
+                    and getattr(order, "submission_state", "unknown") in {"not_submitted", "rejected"}
+                    and not order.order_id):
+                # The executor proves no remote order exists; retry is safe next cycle.
+                self._pending_orders.remove(po)
+                return
+            po["order_id"] = order.order_id
+            self._save_pending_orders()
+            self._recently_confirmed_tokens = set()
+            if self._apply_order_snapshot(po, order):
+                self._archive_order(po, order)
+                self._pending_orders.remove(po)
+            if not order.order_id or order.status == OrderStatus.FAILED:
+                self._mark_unreconciled("submission_failed_or_unknown", market_id=po["market_id"],
+                                        order_id=order.order_id)
+        except Exception:
+            self._mark_unreconciled("submission_unknown", market_id=po["market_id"])
+            logger.exception("Order submission retained for reconciliation")
+        finally:
+            self._save_pending_orders()
+            self._resync_portfolio_trackers()
+
+    async def _fee_rate_bps(self, token_id):
+        fee_fn = getattr(self.executor, "get_fee_rate_bps", None)
+        if fee_fn is not None:
+            return await asyncio.to_thread(fee_fn, token_id)
+        # Public, read-only CLOB endpoint. Missing/malformed metadata is unknown,
+        # never silently zero fees.
+        import httpx
+        async with httpx.AsyncClient(timeout=5) as client:
+            response = await client.get("https://clob.polymarket.com/fee-rate",
+                                        params={"token_id": token_id})
+            response.raise_for_status()
+            return response.json().get("base_fee")
 
     async def _execute_entry(self, opp, size_usdc: float, market_map: dict) -> None:
-        """Execute a BUY order for a detected edge."""
+        if self._entries_blocked() or opp.market_id not in self._valid_predictions:
+            return
         market = market_map.get(opp.market_id)
-        if not market:
+        if not market or not market.end_date:
             return
-
-        # Correct token and side based on YES/NO direction
-        if opp.side == "YES":
-            token_id = market.yes_token_id
-            entry_price = market.yes_price
-        else:
-            token_id = market.no_token_id
-            entry_price = 1.0 - market.yes_price
-
-        shares, _ = self._normalize_entry_order(size_usdc, entry_price)
-        if shares <= 0:
+        try:
+            end = datetime.fromisoformat(market.end_date.replace("Z", "+00:00"))
+            hours = (end - datetime.now(timezone.utc)).total_seconds() / 3600
+            buffer = max(self.positions.pre_resolution_hours + 2.0,
+                         self.config.get("position", {}).get("min_entry_hours", 4.0))
+            if hours <= buffer:
+                return
+        except (ValueError, TypeError):
             return
-
-        # Pre-flight balance/allowance check (avoid API rejection)
-        if not self.executor.has_sufficient_balance(
-            side=OrderSide.BUY, price=entry_price, size=shares, token_id=token_id
-        ):
-            logger.info(
-                f"⏭️  Entry skipped for {opp.market_id}: insufficient pUSD balance/allowance"
-            )
-            return
-
-        order = self.executor.place_order(
-            token_id=token_id,
-            side=OrderSide.BUY,
-            price=entry_price,
-            size=shares,
-            condition_id=market.condition_id,
-        )
-
-        if order.status == OrderStatus.FAILED:
-            logger.warning(f"❌ Entry order failed for {opp.market_id}")
-            return
-
-        # Poll for fill: limit orders may not fill instantly
-        poll_attempts = 6  # 6 x 5s = 30s max wait
-        poll_interval = 5
-        for attempt in range(poll_attempts):
-            order = self.executor.refresh_order_status(order)
-            if order.status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED):
-                break
-            if order.status in (OrderStatus.CANCELLED, OrderStatus.FAILED):
-                break
-            if attempt < poll_attempts - 1:
-                logger.info(
-                    f"⏳ Waiting for fill {opp.market_id}: "
-                    f"attempt {attempt + 1}/{poll_attempts}, status={order.status.value}"
-                )
-                await asyncio.sleep(poll_interval)
-
-        if order.status in (OrderStatus.FILLED, OrderStatus.PARTIALLY_FILLED) and order.filled_size > 0:
-            # Use actual executed size/avg price (may differ from Kelly size or be partial)
-            actual_size = order.filled_size
-            avg_price = order.filled_avg_price or entry_price
-            actual_size_usdc = round(actual_size * avg_price, 4)
-
-            position = Position(
-                market_id=opp.market_id,
-                condition_id=market.condition_id,
-                token_id=token_id,
-                side=opp.side,
-                entry_price=avg_price,
-                size=actual_size,
-                size_usdc=actual_size_usdc,
-                p_hat_at_entry=opp.p_hat,
-                market_price_at_entry=opp.market_price,
-                end_date=market.end_date,
-            )
-            self.positions.add_position(position)
-            self.risk.record_position(opp.market_id, actual_size_usdc)
-            self.kelly.record_position(opp.market_id, actual_size_usdc)
-
-            if order.status == OrderStatus.PARTIALLY_FILLED:
-                logger.warning(
-                    f"⚠️  Entry partially filled for {opp.market_id}: "
-                    f"{actual_size:.2f}/{order.size:.2f} shares"
-                )
-
-            self._print_entry(opp, avg_price, actual_size, actual_size_usdc, order)
-        elif order.status in (OrderStatus.OPEN, OrderStatus.PENDING):
-            # Order still on the book — save as pending for next cycle check
-            self._add_pending_order(order.order_id, opp, market, token_id, entry_price, shares)
-        else:
-            logger.warning(
-                f"❌ Entry order {opp.market_id}: status={order.status.value}, not recording position"
-            )
+        token_id = market.yes_token_id if opp.side == "YES" else market.no_token_id
+        try:
+            book = await asyncio.wait_for(self.client.get_orderbook(token_id), timeout=5)
+            if not book.asks or not 0 <= time.time() - book.timestamp <= 10:
+                return
+            levels = sorted(book.asks, key=lambda x: float(x.price))
+            entry_price = float(levels[0].price)
+            if not 0 < entry_price < self.positions.near_ceiling_price:
+                return
+            meta = await asyncio.to_thread(self.executor.fetch_market_meta, market.condition_id)
+            tick = float(meta.get("tick_size", 0)) if meta else 0
+            if not math.isfinite(tick) or not 0 < tick < 1:
+                return
+            entry_price = round(math.ceil((entry_price - 1e-12) / tick) * tick, 8)
+            if not 0 < entry_price < self.positions.near_ceiling_price:
+                return
+            shares, cost = self._normalize_entry_order(size_usdc, entry_price, float(meta.get("min_order_size", 5)))
+            if shares <= 0 or cost <= 0:
+                return
+            # Use only executable depth at the exact order limit; do not infer
+            # liquidity from Gamma volume, mid-price, or the opposite token.
+            depth = sum(float(x.size) for x in levels if float(x.price) <= entry_price)
+            if not math.isfinite(depth) or depth < shares:
+                return
+            fee_bps = await self._fee_rate_bps(token_id)
+            if fee_bps is None or not math.isfinite(float(fee_bps)) or float(fee_bps) < 0:
+                return
+            fee = float(fee_bps) / 10000  # conservative absolute per-share bound
+            # Revalidate expiry after book/fee I/O, not just at cycle start.
+            refreshed = self._fresh_prediction(market)
+            if refreshed is None:
+                return
+            p_hat, confidence = refreshed
+            probability = p_hat if opp.side == "YES" else 1 - p_hat
+            if probability - entry_price - fee < self.edge_detector.min_edge:
+                return
+            budget = cost + shares * fee
+            available = max(0, self._cycle_balance - self._pending_reserve())
+            event_id = self._event_key(market)
+            event_cap = self.config.get("risk", {}).get("max_event_exposure_usdc", self.kelly.max_position_usdc)
+            if (budget > size_usdc + 1e-9
+                    or budget > min(available, self.kelly.remaining_capacity)
+                    or self._event_exposure(event_id) + budget > event_cap
+                    or not self.risk.validate_trade(opp.market_id, budget).approved):
+                return
+            # Recheck stop immediately before the submission await (no LLM gap).
+            if self._entries_blocked():
+                return
+            await self._submit_tracked_order(dict(
+                market_id=opp.market_id, condition_id=market.condition_id,
+                token_id=token_id, side=opp.side, order_side="BUY", event_id=event_id,
+                entry_price=entry_price, size=shares, p_hat=p_hat, fee_per_share=fee,
+                market_price=market.yes_price, end_date=market.end_date))
+            # Cache is an upper bound; new commitments also consume this cycle's cash.
+            self._cycle_balance = max(0, self._cycle_balance - budget)
+        except Exception:
+            logger.exception("Entry preflight failed closed for %s", opp.market_id)
 
     async def _execute_exit(self, pos: Position, current_price: float, market_map: dict, reason: str) -> None:
-        """Execute a SELL order to close a position.
-
-        On failure: lower price by exit_price_step and retry next cycle.
-        After exit_max_retries failures: force-close in tracker and accept the loss.
-        """
-        from src.execution.clob_executor import OrderStatus
-
-        # Backfill a missing condition_id from market metadata so the resolved-
-        # market check can run (a resolved market with no condition_id would
-        # otherwise skip straight to a CLOB sell and burn the exit-retry budget).
-        if not pos.condition_id:
-            mkt = market_map.get(pos.market_id)
-            cid = getattr(mkt, "condition_id", "") if mkt else ""
-            if cid:
-                pos.condition_id = cid
-                self.positions._save_state()
-                logger.info(f"🔧 Backfilled condition_id for {pos.market_id}")
-
-        # Skip CLOB sell for already-resolved markets — the redeemer handles those.
-        if pos.condition_id:
+        if any(e.get("kind") in {"untracked_remote_order", "remote_order_inventory_unavailable"}
+               for e in self._unreconciled):
+            return  # Unknown remote BUY/SELL may still change this token's balance.
+        if self.positions.get_position(pos.market_id) is None:
+            return
+        if any(p["token_id"] == pos.token_id for p in self._pending_orders):
+            return  # one outstanding order per token; no overlapping SELLs
+        if any(e.get("market_id") == pos.market_id for e in self._unreconciled):
+            return
+        if not self.dry_run:
             resolution = await asyncio.to_thread(self.redeemer.is_resolved, pos.condition_id)
             if resolution is not None:
-                logger.info(
-                    f"⏭️  Skipping CLOB exit for {pos.market_id} — "
-                    f"market already resolved on-chain, deferring to redeemer"
-                )
                 return
-
-        max_retries = self.positions.exit_max_retries
-        price_step  = self.positions.exit_price_step
-
-        # Use discounted price if previous retries failed.
-        # Safety floor: exit_price_override must not drop below 30% of current market price
-        # (prevents the death-spiral where repeated CLOB failures drive price to $0.01
-        # making the order unfillable even when market has liquidity).
-        if pos.exit_price_override > 0:
-            price_floor = max(round(current_price * 0.30, 4), 0.01)
-            if pos.exit_price_override < price_floor:
-                logger.warning(
-                    f"⚠️  exit_price_override ${pos.exit_price_override:.4f} below floor "
-                    f"${price_floor:.4f} for {pos.market_id} — resetting to market price"
-                )
-                pos.exit_price_override = 0.0
-                pos.exit_retries = 0
-                self.positions._save_state()
-        if pos.exit_price_override > 0:
-            sell_price = pos.exit_price_override
-        else:
-            # Pricing strategy depends on exit urgency:
-            #   - profit_target: conservative (mid - 1 tick), preserve gains
-            #   - stop_loss / pre_resolution / edge_reversal: aggressive (best bid), speed matters
-            urgent = reason in ("stop_loss", "pre_resolution", "edge_reversal")
-            if urgent:
-                sell_price = await self._get_best_bid(pos.token_id, current_price)
-            else:
-                # Profit target: start conservative, the retry mechanism will
-                # lower the price by 1 tick each cycle if it doesn't fill.
-                meta = self.executor.fetch_market_meta(pos.condition_id) if pos.condition_id else {}
-                tick = float(meta.get("tick_size", "0.01"))
-                sell_price = round(current_price - tick, 4)
-        # But never go below 1 tick (avoid 0-price order)
-        sell_price = max(round(sell_price, 4), 0.01)
-
-        if pos.force_close_failed:
-            # Before retrying, sync CLOB balance allowance for this token
-            # (the "not enough balance/allowance" error is often a CLOB cache miss)
-            try:
-                from py_clob_client_v2 import BalanceAllowanceParams, AssetType
-                if self.executor._clob_client:
-                    self.executor._clob_client.update_balance_allowance(
-                        params=BalanceAllowanceParams(
-                            asset_type=AssetType.CONDITIONAL,
-                            token_id=pos.token_id,
-                            signature_type=0,
-                        )
-                    )
-                    # Reset retry state after successful sync
-                    pos.exit_retries = 0
-                    pos.exit_price_override = 0.0
-                    pos.force_close_failed = False
-                    self.positions._save_state()
-                    logger.info(
-                        f"🔄 CLOB allowance resynced for {pos.market_id} — "
-                        f"reset exit retries, retrying sell"
-                    )
-            except Exception as sync_err:
-                logger.warning(
-                    f"🚨 force_close_failed still active for {pos.market_id} "
-                    f"(CLOB sync failed: {sync_err}) — manual intervention may be required"
-                )
-
-        # Pre-flight: use on-chain balance as sell size (source of truth)
-        actual_balance = await asyncio.to_thread(
-            self.executor._onchain_token_balance, pos.token_id
-        )
-        if actual_balance == float("inf"):
-            actual_balance = pos.size  # RPC failed, fallback
-        sell_size = actual_balance
-        if sell_size < 0.01:
-            # Tokens are gone but the market is NOT resolved (checked above) —
-            # an earlier exit order almost certainly filled out-of-band between
-            # cycles. Close the position and record PnL with the best estimate
-            # available (the price that triggered this exit) rather than leaving
-            # a zombie whose realized PnL never reaches the trackers.
-            est_exit_price = pos.exit_price_override or current_price
-            est_pnl = (est_exit_price - pos.entry_price) * pos.size
-            est_pnl_pct = (
-                (est_exit_price - pos.entry_price) / pos.entry_price
-                if pos.entry_price else 0.0
-            )
-            logger.warning(
-                f"🧹 Exit reconcile for {pos.market_id}: on-chain balance "
-                f"{actual_balance:.4f} ~ 0 — prior exit order likely filled out-of-band. "
-                f"Closing with estimated PnL ${est_pnl:+.2f} @ ~${est_exit_price:.3f}"
-            )
-            self.risk.record_pnl(est_pnl)
-            self.positions.close_position(pos.market_id)
-            self.risk.close_position(pos.market_id)
-            self.kelly.close_position(pos.market_id)
-            self._add_exit_cooldown(pos.market_id)
-            self._record_close(ClosedTrade(
-                market_id=pos.market_id,
-                side=pos.side,
-                entry_price=pos.entry_price,
-                exit_price=est_exit_price,
-                size_usdc=pos.size_usdc,
-                realized_pnl=round(est_pnl, 4),
-                realized_pnl_pct=round(est_pnl_pct, 4),
-                exit_reason=f"{reason}_reconciled",
-            ))
-            return
-        if abs(sell_size - pos.size) > 0.001:
-            logger.info(
-                f"📐 Sell size from chain for {pos.market_id}: {sell_size:.4f} (state was {pos.size:.4f})"
-            )
-
-        order = self.executor.place_order(
-            token_id=pos.token_id,
-            side=OrderSide.SELL,
-            price=sell_price,
-            size=sell_size,
-            condition_id=pos.condition_id,
-        )
-
-        # Poll for fill: limit orders may not fill instantly
-        for attempt in range(6):
-            order = self.executor.refresh_order_status(order)
-            if order.status not in (OrderStatus.OPEN, OrderStatus.PENDING):
-                break
-            if attempt < 5:
-                logger.info(
-                    f"⏳ Waiting for exit fill {pos.market_id}: "
-                    f"attempt {attempt + 1}/6, status={order.status.value}"
-                )
-                await asyncio.sleep(5)
-
-        if order.status == OrderStatus.FAILED:
-            pos.exit_retries += 1
-            new_price = round(sell_price - price_step, 4)
-            pos.exit_price_override = max(new_price, 0.01)
-            self.positions._save_state()
-
-            if pos.exit_retries >= max_retries:
-                logger.warning(
-                    f"🚨 Exit gave up after {max_retries} retries for {pos.market_id} [{reason}] — "
-                    f"marking force_close_failed; tokens may remain in wallet"
-                )
-                pos.force_close_failed = True
-                self.positions._save_state()
-                self._add_cooldown(pos.market_id)  # prevent immediate re-entry
-                return  # keep position open for retry/manual intervention
-            else:
-                logger.warning(
-                    f"⚠️  Exit retry {pos.exit_retries}/{max_retries} for {pos.market_id} [{reason}] — "
-                    f"next attempt @ ${pos.exit_price_override:.4f}"
-                )
-                return  # keep position open, retry next cycle
-        elif order.status in (OrderStatus.OPEN, OrderStatus.PENDING):
-            # Order sat on the book for 30s without filling — treat as a soft failure.
-            # Increment retry counter and lower price for next attempt so we eventually
-            # cross the spread and hit the bid.
-            pos.exit_retries += 1
-
-            if pos.exit_retries >= max_retries:
-                logger.warning(
-                    f"🚨 Exit order unfilled after {max_retries} cycles for {pos.market_id} [{reason}] — "
-                    f"marking force_close_failed"
-                )
-                pos.force_close_failed = True
-                pos.exit_price_override = 0.0  # reset so next attempt uses best bid
-                self.positions._save_state()
-                self._add_cooldown(pos.market_id)
+            balance = await asyncio.to_thread(self.executor._onchain_token_balance, pos.token_id)
+            if balance is None or not math.isfinite(balance) or abs(balance - pos.size) > 0.01:
+                self._mark_unreconciled("exit_balance_mismatch", market_id=pos.market_id)
                 return
-
-            # After half the retries, escalate: drop the conservative pricing
-            # and switch to best bid to force a fill.
-            if pos.exit_retries >= max_retries // 2:
-                pos.exit_price_override = 0.0  # reset → next cycle will use best bid
-                logger.warning(
-                    f"⏳ Exit escalated for {pos.market_id} [{reason}] — "
-                    f"retry {pos.exit_retries}/{max_retries}, switching to best bid"
-                )
-            else:
-                new_price = round(sell_price - price_step, 4)
-                pos.exit_price_override = max(new_price, 0.01)
-                logger.warning(
-                    f"⏳ Exit order unfilled for {pos.market_id} [{reason}] — "
-                    f"retry {pos.exit_retries}/{max_retries}, "
-                    f"next attempt @ ${pos.exit_price_override:.4f}"
-                )
-            self.positions._save_state()
-            return
-        elif order.status == OrderStatus.PARTIALLY_FILLED:
-            filled = order.filled_size if order.filled_size > 0 else 0
-            avg_price = order.filled_avg_price if order.filled_avg_price > 0 else sell_price
-            if filled > 0 and filled < pos.size:
-                # Record partial PnL
-                partial_pnl = (avg_price - pos.entry_price) * filled
-                self.risk.record_pnl(partial_pnl)
-                # Record the filled portion to the performance tracker too, so
-                # partial exits feed adaptive tuning / calibration like full closes.
-                partial_cost = pos.size_usdc * (filled / pos.size) if pos.size > 0 else 0.0
-                self._record_close(ClosedTrade(
-                    market_id=pos.market_id,
-                    side=pos.side,
-                    entry_price=pos.entry_price,
-                    exit_price=avg_price,
-                    size_usdc=round(partial_cost, 4),
-                    realized_pnl=round(partial_pnl, 4),
-                    realized_pnl_pct=round(partial_pnl / partial_cost, 4) if partial_cost else 0.0,
-                    exit_reason=f"{reason}_partial",
-                ))
-                # Reduce position size to remaining unfilled portion
-                remaining = pos.size - filled
-                scale = remaining / pos.size if pos.size > 0 else 1.0
-                pos.size = round(remaining, 6)
-                pos.size_usdc = round(pos.size_usdc * scale, 4)
-                pos.exit_retries = 0
-                pos.exit_price_override = 0.0
-                self._set_portfolio_exposure(pos.market_id, pos.size_usdc)
-                self.positions._save_state()
-                logger.warning(
-                    f"⚠️  Exit partially filled for {pos.market_id} [{reason}] — "
-                    f"{filled:.2f} sold @ ${avg_price:.3f}, "
-                    f"remaining {pos.size:.2f} shares (${pos.size_usdc:.2f} USDC)"
-                )
-            else:
-                logger.warning(
-                    f"⚠️  Exit partially filled for {pos.market_id} [{reason}] — "
-                    f"{order.filled_size:.2f}/{sell_size:.2f} shares, no size update"
-                )
-            return
-
-        effective_price = order.filled_avg_price if order.filled_avg_price > 0 else sell_price
-        actual_exit_size = order.filled_size if order.filled_size > 0 else pos.size
-        closed_size_usdc = pos.size_usdc
-        pnl = (effective_price - pos.entry_price) * actual_exit_size
-        pnl_pct = (effective_price - pos.entry_price) / pos.entry_price if pos.entry_price else 0
-        self.risk.record_pnl(pnl)
-        self.positions.close_position(pos.market_id)
-        self.risk.close_position(pos.market_id)
-        self.kelly.close_position(pos.market_id)
-        # Start general exit cooldown — prevents re-entry for exit_cooldown_hours
-        self._add_exit_cooldown(pos.market_id)
-        # Sync CLOB balance after exit so freed pUSD collateral is visible for next entry
-        await asyncio.to_thread(self.executor._sync_clob_balance)
-
-        logger.info(
-            f"🚪 Closed {pos.market_id} {pos.side} [{reason}] — "
-            f"PnL: ${pnl:+.2f} ({pnl_pct:+.1%}) | "
-            f"entry=${pos.entry_price:.3f} exit=${effective_price:.3f}"
-        )
-
-        # Record to performance tracker
-        trade = ClosedTrade(
-            market_id=pos.market_id,
-            side=pos.side,
-            entry_price=pos.entry_price,
-            exit_price=effective_price,
-            size_usdc=closed_size_usdc,
-            realized_pnl=round(pnl, 4),
-            realized_pnl_pct=round(pnl_pct, 4),
-            exit_reason=reason,
-        )
-        self._record_close(trade)
+        try:
+            book = await asyncio.wait_for(self.client.get_orderbook(pos.token_id), timeout=5)
+            if not book.bids or not 0 <= time.time() - book.timestamp <= 10:
+                return
+            bids = sorted(book.bids, key=lambda x: float(x.price), reverse=True)
+            price = float(bids[0].price)
+            depth = sum(float(x.size) for x in bids if float(x.price) >= price)
+            if not 0 < price < 1 or not math.isfinite(depth) or depth <= 0:
+                return
+            size = min(pos.size, depth)
+            await self._submit_tracked_order(dict(
+                market_id=pos.market_id, condition_id=pos.condition_id,
+                token_id=pos.token_id, side=pos.side, order_side="SELL",
+                entry_price=price, size=size, reason=reason, event_id=pos.event_id))
+        except Exception:
+            logger.exception("Exit book unavailable; position retained")
 
     def _record_close(self, trade: ClosedTrade) -> None:
         """Record a closed trade and run adaptive parameter tuning when due.
@@ -1574,7 +961,8 @@ class Trader:
         self.perf.record_close(trade)
 
         # Adaptive strategy adjustment (every EVAL_EVERY trades)
-        if self.perf.should_evaluate():
+        if (self.config.get("strategy", {}).get("auto_tune", False)
+                and not self._unreconciled and self.perf.should_evaluate()):
             current_params = {
                 "kelly_fraction":    self._strat_cfg.get("kelly_fraction", 0.25),
                 "min_edge":          self._strat_cfg.get("min_edge", 0.05),
@@ -1589,93 +977,58 @@ class Trader:
                 logger.info("✅ Strategy parameters updated in-memory")
 
     async def _check_redemptions(self) -> None:
-        """Check all open positions for on-chain resolution and auto-redeem."""
+        if not self.dry_run and not self.config.get("trading", {}).get("auto_redeem", False):
+            return  # Receipt-attributed net accounting required before automatic redemption.
+        if self.dry_run:
+            return
         for pos in list(self.positions.open_positions):
-            if not pos.condition_id:
-                continue  # cannot check resolution without a condition_id
+            if any(e.get("market_id") == pos.market_id for e in self._unreconciled):
+                continue
+            if not pos.condition_id or any(p["token_id"] == pos.token_id for p in self._pending_orders):
+                continue
             resolution = await asyncio.to_thread(self.redeemer.is_resolved, pos.condition_id)
             if resolution is None:
                 continue
-
-            # Determine if our side won
-            if pos.side == "YES":
-                payout = resolution["payout_yes"]
+            # Resolution plus zero balance does not prove who sold/redeemed at
+            # what price. Require measured redemption proceeds; no face-value guess.
+            balance = await asyncio.to_thread(self.executor._onchain_token_balance, pos.token_id)
+            if balance is None or not math.isfinite(balance) or abs(balance - pos.size) > 0.01:
+                self._mark_unreconciled("redemption_balance_mismatch", market_id=pos.market_id)
+                continue
+            payout = resolution["payout_yes"] if pos.side == "YES" else resolution["payout_no"]
+            evidence = {}
+            if payout == 0:
+                proceeds = 0.0  # verified worthless outcome, not an inferred sale
             else:
-                payout = resolution["payout_no"]
-
-            denominator = resolution.get("denominator", 1) or 1
-            payout_ratio = payout / denominator
-            won = payout > 0
-            logger.info(
-                f"🏁 Market {pos.market_id} RESOLVED on-chain — "
-                f"{pos.side} {'WON ✅' if won else 'LOST ❌'} "
-                f"(payout: YES={resolution['payout_yes']}, NO={resolution['payout_no']})"
-            )
-
-            # Resolve neg-risk metadata off the event loop; redemption RPCs are also blocking.
-            neg_info = await asyncio.to_thread(
-                self.redeemer._lookup_neg_risk_info, pos.condition_id, pos.token_id
-            )
-            neg_risk = bool(neg_info and neg_info.get("neg_risk"))
-
-            redeemed = await asyncio.to_thread(
-                self.redeemer.redeem,
-                pos.condition_id,
-                neg_risk,
-                pos.token_id,
-            )
-
-            # If we WON but redeem returned $0, check on-chain balance.
-            # If no tokens remain, they were already redeemed — close cleanly.
-            if won and redeemed == 0:
-                on_chain_bal = await asyncio.to_thread(
-                    self.redeemer.get_token_balance, pos.token_id
-                )
-                if on_chain_bal is None:
-                    logger.warning(
-                        f"⚠️  {pos.market_id} WON but redeem returned $0 and "
-                        f"balance probe failed — will retry next cycle"
-                    )
+                info = await asyncio.to_thread(self.redeemer._lookup_neg_risk_info, pos.condition_id, pos.token_id)
+                self._mark_unreconciled("redemption_intent", market_id=pos.market_id, condition_id=pos.condition_id)
+                proceeds = await asyncio.to_thread(self.redeemer.redeem, pos.condition_id,
+                                                   bool(info and info.get("neg_risk")), pos.token_id, pos.side)
+                evidence = getattr(self.redeemer, "last_redemption_evidence", None)
+                if isinstance(evidence, dict):
+                    _atomic_write_json(self._state_dir / ("redemption-" + pos.condition_id + ".json"), evidence)
+                if (not isinstance(evidence, dict) or evidence.get("status") != "confirmed"
+                        or evidence.get("condition_id", "").lower() != pos.condition_id.lower()):
+                    self._mark_unreconciled("redemption_proceeds_unverified", market_id=pos.market_id)
                     continue
-                if on_chain_bal > 0:
-                    logger.warning(
-                        f"⚠️  {pos.market_id} WON but redeem returned $0 "
-                        f"(balance={on_chain_bal / 1e6:.6f}) — will retry next cycle"
-                    )
+                if proceeds is None or not math.isfinite(proceeds) or proceeds <= 0:
+                    self._mark_unreconciled("redemption_proceeds_unverified", market_id=pos.market_id)
                     continue
-                logger.info(
-                    f"✅ {pos.market_id} WON — on-chain balance is 0, "
-                    f"tokens already redeemed. Closing position."
-                )
-                redeemed = pos.size * payout_ratio
-
-            # Close position in tracker
-            closed_size_usdc = pos.size_usdc
-            pnl = redeemed - closed_size_usdc if won else -closed_size_usdc
-            self.risk.record_pnl(pnl)
-            self.positions.close_position(pos.market_id)
-            self.risk.close_position(pos.market_id)
-            self.kelly.close_position(pos.market_id)
-            self._add_exit_cooldown(pos.market_id)
-
-            from src.strategy.performance_tracker import ClosedTrade
-            exit_price = payout_ratio if won else 0.0
-            trade = ClosedTrade(
-                market_id=pos.market_id,
-                side=pos.side,
-                entry_price=pos.entry_price,
-                exit_price=exit_price,
-                size_usdc=closed_size_usdc,
-                realized_pnl=round(pnl, 4),
-                realized_pnl_pct=round(pnl / closed_size_usdc, 4) if closed_size_usdc else 0,
+            pnl = proceeds - pos.size_usdc
+            self._record_close(ClosedTrade(
+                market_id=pos.market_id, side=pos.side, entry_price=pos.entry_price,
+                exit_price=proceeds / pos.size, size_usdc=pos.size_usdc,
+                realized_pnl=pnl, realized_pnl_pct=pnl / pos.size_usdc if pos.size_usdc else 0,
                 exit_reason="resolution",
-            )
-            self._record_close(trade)
-
-            logger.info(
-                f"🏁 Redeemed {pos.market_id} {pos.side} — "
-                f"PnL: ${pnl:+.2f} | redeemed: ${redeemed:.4f} collateral"
-            )
+                verification="receipt_gross_only" if payout else "resolved_zero",
+                transaction_hash=evidence.get("tx_hash", "") if payout else ""))
+            self._mark_unreconciled("net_redemption_pnl_unverified", condition_id=pos.condition_id)
+            self.positions.close_position(pos.market_id)
+            self._unreconciled = [e for e in self._unreconciled if not (
+                e.get("kind") == "redemption_intent" and e.get("market_id") == pos.market_id)]
+            _atomic_write_json(self._unreconciled_file, self._unreconciled)
+            self._add_exit_cooldown(pos.market_id)
+            self._resync_portfolio_trackers()
 
     def _print_entry(self, opp, entry_price, shares, size_usdc, order) -> None:
         table = Table(title="📈 Entry", show_header=False, box=None)
@@ -1690,34 +1043,51 @@ class Trader:
         console.print(table)
 
     async def run(self) -> None:
+        try:
+            await self._run_locked()
+        finally:
+            # Cancellation of to_thread does not stop its worker. Drain writers
+            # before unlocking, including startup/order work still in flight.
+            await asyncio.get_running_loop().shutdown_default_executor()
+            self.close_state_lock()
+
+    async def _run_locked(self) -> None:
         self._running = True
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, self._shutdown)
 
-        self._reconcile_startup_state()
+        try:
+            await asyncio.to_thread(self._reconcile_startup_state)
 
-        console.print("\n[bold green]🚀 Polymarket Trader[/bold green]")
-        console.print(f"  Mode:      {'🔵 MOCK' if self.client.mock else '🟢 LIVE DATA'}")
-        console.print(f"  Dry run:   {self.dry_run} {'(no real orders)' if self.dry_run else '⚡ REAL ORDERS'}")
-        console.print(f"  Kelly:     {self.kelly.kelly_fraction}x")
-        console.print(f"  Min edge:  {self.edge_detector.min_edge}")
-        console.print(f"  Interval:  {self.loop_interval}s")
-        console.print(f"  Exit:      profit +{self.positions.profit_target_pct:.0%} / "
-                      f"stop -{self.positions.stop_loss_pct:.0%} / "
-                      f"{self.positions.pre_resolution_hours:.0f}h before resolution\n")
+            console.print("\n[bold green]🚀 Polymarket Trader[/bold green]")
+            console.print(f"  Mode:      {'🔵 MOCK' if self.client.mock else '🟢 LIVE DATA'}")
+            console.print(f"  Dry run:   {self.dry_run} {'(no real orders)' if self.dry_run else '⚡ REAL ORDERS'}")
+            console.print(f"  Kelly:     {self.kelly.kelly_fraction}x")
+            console.print(f"  Min edge:  {self.edge_detector.min_edge}")
+            console.print(f"  Interval:  {self.loop_interval}s")
+            console.print(f"  Exit:      profit +{self.positions.profit_target_pct:.0%} / "
+                          f"stop -{self.positions.stop_loss_pct:.0%} / "
+                          f"{self.positions.pre_resolution_hours:.0f}h before resolution\n")
 
-        while self._running:
-            try:
-                await self.run_cycle()
-            except Exception as e:
-                logger.error(f"Cycle error: {e}", exc_info=True)
-            if self._running:
-                await asyncio.sleep(self.loop_interval)
-
-        self.executor.cancel_all()
-        await self.client.close()
-        console.print("[bold red]🛑 Stopped[/bold red]")
+            while self._running:
+                try:
+                    await self.run_cycle()
+                except Exception as e:
+                    logger.error(f"Cycle error: {e}", exc_info=True)
+                if self._running:
+                    await asyncio.sleep(self.loop_interval)
+        finally:
+            self._running = False
+            if self._llm_task:
+                self._llm_task.cancel()
+            # Persisted orders remain tracked through cancellation and restart.
+            for po in self._pending_orders:
+                if po.get("order_id"):
+                    await asyncio.to_thread(self.executor.cancel_order, po["order_id"])
+            await asyncio.to_thread(self._check_pending_orders)
+            await self.client.close()
+            console.print("[bold red]🛑 Stopped[/bold red]")
 
     def _shutdown(self):
         logger.info("Shutdown signal received")
@@ -1725,6 +1095,7 @@ class Trader:
 
 
 def main():
+    load_dotenv(Path(__file__).parent.parent / ".env")
     config = load_config()
     setup_logging(config)
     trader = Trader(config)

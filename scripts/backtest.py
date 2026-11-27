@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """
-Simple Backtesting Framework
+TOY synthetic strategy demonstration — NOT a historical backtest.
 
-Simulates the trading strategy on historical price data.
+Signals are generated using the known true probability, outcomes are freshly
+sampled per trade, and positions settle immediately with no fees, liquidity,
+slippage or capital lockup. These assumptions are unrealistic; all displayed
+PnL/returns are toy outputs and MUST NOT be used as profitability evidence.
+For user-supplied real point-in-time exports use scripts/replay_forecasts.py.
 """
 
 import sys
@@ -74,8 +78,10 @@ def run_backtest(
     initial_bankroll: float = 1000.0,
     seed: int = 42,
 ):
-    """Run a simple backtest."""
-    console.print(f"\n[bold]📊 Backtest: true_prob={true_prob}, n_steps={n_steps}[/bold]")
+    """Run the legacy TOY simulation; never evidence of trading profitability."""
+    console.print("[bold red]TOY / SYNTHETIC ONLY — NOT PROFITABILITY EVIDENCE[/bold red]")
+    console.print("Known-probability signals; immediate random settlements; no fees or liquidity constraints.")
+    console.print(f"\n[bold]📊 TOY simulation: true_prob={true_prob}, n_steps={n_steps}[/bold]")
     console.print(f"   Kelly fraction: {kelly_fraction}x, Min edge: {min_edge}")
     console.print(f"   Initial bankroll: ${initial_bankroll:.2f}\n")
 
@@ -162,7 +168,7 @@ def run_backtest(
         max_drawdown = max(max_drawdown, drawdown)
 
     # Results
-    table = Table(title="📈 Backtest Results")
+    table = Table(title="TOY / SYNTHETIC Results — not historical performance")
     table.add_column("Metric", style="bold")
     table.add_column("Value")
 
@@ -174,7 +180,6 @@ def run_backtest(
     table.add_row("Final Bankroll", f"${bankroll:,.2f}")
     table.add_row("Return", f"{(bankroll / initial_bankroll - 1):+.1%}")
     table.add_row("Max Drawdown", f"{max_drawdown:.1%}")
-    table.add_row("Sharpe (approx)", f"{total_pnl / (max_drawdown * initial_bankroll + 1):.2f}")
 
     console.print(table)
 

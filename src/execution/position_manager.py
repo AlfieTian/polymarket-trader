@@ -47,6 +47,7 @@ class Position:
     exit_retries: int = 0          # failed exit attempts so far
     exit_price_override: float = 0.0  # lowered price after retries (0 = use market price)
     force_close_failed: bool = False  # exit retries exhausted; manual intervention likely
+    event_id: str = ""  # shared event exposure; unknown groups are conservative
 
     @property
     def current_value(self) -> float:
@@ -114,7 +115,9 @@ class PositionManager:
         exit_max_retries: int = 5,
         exit_price_step: float = 0.01,
         near_ceiling_price: float = 0.98,
+        state_file: Path | None = None,
     ):
+        self.state_file = Path(state_file) if state_file is not None else STATE_FILE
         self.profit_target_pct = profit_target_pct
         self.stop_loss_pct = stop_loss_pct
         self.pre_resolution_hours = pre_resolution_hours
@@ -133,13 +136,12 @@ class PositionManager:
         (e.g. an old state file written before a field was added) only drops
         that one position instead of abandoning every position.
         """
-        if not STATE_FILE.exists():
+        if not self.state_file.exists():
             return
         try:
-            data = json.loads(STATE_FILE.read_text())
+            data = json.loads(self.state_file.read_text())
         except Exception as e:
-            logger.warning(f"Could not read position state file: {e}")
-            return
+            raise RuntimeError("Position state unreadable; refusing empty portfolio") from e
 
         known = {f.name for f in fields(Position)}
         restored, skipped = 0, 0
@@ -156,6 +158,8 @@ class PositionManager:
                     f"Skipping unloadable position record "
                     f"{d.get('market_id', '?') if isinstance(d, dict) else '?'}: {e}"
                 )
+        if skipped:
+            raise RuntimeError("Malformed position records require reconciliation")
         logger.info(
             f"📂 Restored {restored} positions from disk"
             + (f" ({skipped} skipped — malformed)" if skipped else "")
@@ -164,19 +168,19 @@ class PositionManager:
     def _save_state(self):
         """Persist current positions to disk."""
         try:
-            STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
             def _pos_dict(p):
                 d = asdict(p)
                 d.pop("_current_price", None)  # non-serializable runtime field
                 return d
             payload = json.dumps([_pos_dict(p) for p in self._positions.values()], indent=2)
-            tmp_path = STATE_FILE.with_suffix(".tmp")
+            tmp_path = self.state_file.with_suffix(".tmp")
             with open(tmp_path, "w", encoding="utf-8") as f:
                 f.write(payload)
             # Atomic replace to avoid partial writes on crash
-            os.replace(tmp_path, STATE_FILE)
+            os.replace(tmp_path, self.state_file)
         except Exception as e:
-            logger.warning(f"Could not save position state: {e}")
+            raise RuntimeError("Position state persistence failed") from e
 
     def add_position(self, position: Position) -> None:
         """Record a new open position.
@@ -188,6 +192,8 @@ class PositionManager:
         """
         existing = self._positions.get(position.market_id)
         if existing is not None:
+            if existing.token_id != position.token_id or existing.side != position.side:
+                raise ValueError("Cannot merge distinct tokens/outcomes into one position")
             # Accumulate: weighted-average entry price, sum sizes
             total_usdc = existing.size_usdc + position.size_usdc
             total_size = existing.size + position.size

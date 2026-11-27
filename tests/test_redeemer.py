@@ -33,17 +33,17 @@ def test_check_and_redeem_all_passes_token_id(monkeypatch):
         lambda condition_id, token_id="": (token_id == "tok-1", True),
     )
 
-    def fake_redeem(condition_id: str, neg_risk: bool = False, token_id: str = "") -> float:
-        calls.append((condition_id, neg_risk, token_id))
+    def fake_redeem(condition_id: str, neg_risk: bool = False, token_id: str = "", side: str = "") -> float:
+        calls.append((condition_id, neg_risk, token_id, side))
         return 12.5
 
     monkeypatch.setattr(redeemer, "redeem", fake_redeem)
 
     results = redeemer.check_and_redeem_all(
-        [{"market_id": "m1", "condition_id": "cid-1", "token_id": "tok-1"}]
+        [{"market_id": "m1", "condition_id": "cid-1", "token_id": "tok-1", "side": "NO"}]
     )
 
-    assert calls == [("cid-1", True, "tok-1")]
+    assert calls == [("cid-1", True, "tok-1", "NO")]
     assert results == [{
         "market_id": "m1",
         "condition_id": "cid-1",
@@ -88,6 +88,14 @@ def test_redeemer_falls_back_to_secondary_rpc(monkeypatch):
             return None
 
     class _FakeEth:
+        def __init__(self, rpc):
+            self.rpc = rpc
+
+        @property
+        def chain_id(self):
+            rpc_attempts.append(self.rpc)
+            return 137 if self.rpc.endswith('drpc.org') else 1
+
         def contract(self, **_kwargs):
             return object()
 
@@ -100,7 +108,7 @@ def test_redeemer_falls_back_to_secondary_rpc(monkeypatch):
         def __init__(self, provider: _FakeProvider):
             self.rpc = provider.rpc
             self.middleware_onion = _FakeMiddleware()
-            self.eth = _FakeEth()
+            self.eth = _FakeEth(self.rpc)
 
         def is_connected(self):
             rpc_attempts.append(self.rpc)
@@ -126,18 +134,28 @@ def test_redeemer_falls_back_to_secondary_rpc(monkeypatch):
     assert redeemer._ensure_connected() is True
 
     assert rpc_attempts == [
-        "https://polygon-rpc.com",
         "https://polygon-bor-rpc.publicnode.com",
+        "https://polygon.drpc.org",
     ]
-    assert redeemer.w3.rpc == "https://polygon-bor-rpc.publicnode.com"
+    assert redeemer.w3.rpc == "https://polygon.drpc.org"
 
 
 def test_redeemer_degrades_gracefully_when_all_rpcs_fail(monkeypatch):
+    rpc_attempts = []
+    monkeypatch.setattr("src.execution.redeemer.RPC_LIST", ["https://wrong-chain.invalid"])
     class _FakeMiddleware:
         def inject(self, *_args, **_kwargs):
             return None
 
     class _FakeEth:
+        def __init__(self, rpc):
+            self.rpc = rpc
+
+        @property
+        def chain_id(self):
+            rpc_attempts.append(self.rpc)
+            return 137 if self.rpc.endswith('drpc.org') else 1
+
         def contract(self, **_kwargs):
             return object()
 
@@ -150,7 +168,7 @@ def test_redeemer_degrades_gracefully_when_all_rpcs_fail(monkeypatch):
         def __init__(self, provider: _FakeProvider):
             self.rpc = provider.rpc
             self.middleware_onion = _FakeMiddleware()
-            self.eth = _FakeEth()
+            self.eth = _FakeEth(self.rpc)
 
         def is_connected(self):
             return False

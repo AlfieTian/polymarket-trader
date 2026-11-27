@@ -9,7 +9,7 @@ For neg_risk (multi-outcome) markets:
 - But redemption requires the NegRiskAdapter to also be "determined"
 - NegRiskAdapter.getDetermined(questionID) must return True
 - We check both: CTF resolution AND NegRiskAdapter determination
-- Fallback: try standard CTF first, then NegRiskAdapter, then both
+- Receipt-only attribution; no speculative alternate-path broadcasts
 """
 
 import json
@@ -29,11 +29,12 @@ NEG_RISK_ADAPTER = "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296"
 # pUSD: Polymarket's new collateral token (replaced USDC.e as of March 2026)
 PUSD = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
 # Legacy USDC.e — still needed for CTF.redeemPositions collateral parameter
-# and as fallback balance check
+# and legacy receipt attribution
 USDC_E = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
 RPC_LIST = [
-    "https://polygon-rpc.com",
     "https://polygon-bor-rpc.publicnode.com",
+    "https://polygon.drpc.org",
+    "https://polygon-rpc.com",
 ]
 
 CTF_ABI = json.loads("""[
@@ -55,10 +56,123 @@ USDC_ABI = json.loads('[{"inputs":[{"name":"","type":"address"}],"name":"balance
 PUSD_ABI = json.loads('[{"inputs":[{"name":"","type":"address"}],"name":"balanceOf","outputs":[{"name":"","type":"uint256"}],"stateMutability":"view","type":"function"}]')
 
 
+def _hex_bytes(value, size=None):
+    raw = bytes.fromhex(value.removeprefix("0x")) if isinstance(value, str) else bytes(value)
+    if size is not None and len(raw) != size:
+        raise ValueError("invalid byte length")
+    return raw
+
+
+def _quantity(value):
+    result = int(value, 16) if isinstance(value, str) and value.startswith("0x") else int(value)
+    if result < 0:
+        raise ValueError("negative quantity")
+    return result
+
+
+def _unknown_evidence(condition_id, wallet, reason="no receipt"):
+    return {"status": "unknown", "condition_id": condition_id, "wallet": wallet,
+            "amount": 0.0, "amounts_raw": {}, "tx_hash": None,
+            "gas_cost_wei": None, "gas_cost_native": None, "reason": reason}
+
+
+def parse_redemption_receipt(receipt, transaction, *, wallet, condition_id, neg_risk=False):
+    """Pure, fail-closed attribution for one direct Polygon redemption call.
+
+    The caller supplies the actual signed transaction (or RPC transaction) and
+    its receipt. Only trusted collateral transfers from the called redemption
+    contract to the caller count. Batch/proxy calls are intentionally unsupported.
+    Amounts are collateral units, NOT USD. Gas is native Polygon currency.
+    """
+    evidence = _unknown_evidence(condition_id, wallet)
+    try:
+        tx_hash = _hex_bytes(transaction['hash'], 32)
+        evidence['tx_hash'] = '0x' + tx_hash.hex()
+        if _hex_bytes(receipt['transactionHash'], 32) != tx_hash:
+            raise ValueError("receipt hash mismatch")
+        # Preserve transaction gas even for a revert or unsupported attribution.
+        if receipt.get('gasUsed') is not None and receipt.get('effectiveGasPrice') is not None:
+            cost = _quantity(receipt['gasUsed']) * _quantity(receipt['effectiveGasPrice'])
+            evidence.update(gas_cost_wei=cost, gas_cost_native=cost / 10**18)
+        status = _quantity(receipt['status'])
+        if status == 0:
+            evidence.update(status='reverted', reason='transaction reverted')
+            return evidence
+        if status != 1:
+            raise ValueError("unknown receipt status")
+        target = NEG_RISK_ADAPTER if neg_risk else CTF_ADDRESS
+        addr = lambda value: _hex_bytes(value, 20)
+        if (_quantity(transaction['chainId']) != 137 or
+                _quantity(transaction.get('value', 0)) != 0 or
+                addr(transaction['from']) != addr(wallet) or
+                addr(transaction['to']) != addr(target) or
+                addr(receipt['from']) != addr(wallet) or addr(receipt['to']) != addr(target)):
+            raise ValueError("transaction ownership/chain mismatch")
+        contract = Web3().eth.contract(abi=NEG_RISK_ABI if neg_risk else CTF_ABI)
+        calldata = transaction.get('input', transaction.get('data'))
+        fn, args = contract.decode_function_input(calldata)
+        if fn.fn_name != 'redeemPositions':
+            raise ValueError("not a redemption call")
+        cid_key = '_conditionId' if neg_risk else 'conditionId'
+        if _hex_bytes(args[cid_key], 32) != _hex_bytes(condition_id, 32):
+            raise ValueError("condition mismatch")
+        # Require canonical calldata: reject trailing batch/other payloads.
+        encoded = contract.encode_abi('redeemPositions', args=list(args.values()))
+        if _hex_bytes(encoded) != _hex_bytes(calldata):
+            raise ValueError("noncanonical calldata")
+        trusted = {addr(PUSD): PUSD, addr(USDC_E): USDC_E}
+        if neg_risk:
+            if len(args['_amounts']) != 2:
+                raise ValueError("unsupported outcome amounts")
+        else:
+            collateral = addr(args['collateralToken'])
+            if (collateral not in trusted or args['parentCollectionId'] != bytes(32)
+                    or list(args['indexSets']) != [1, 2]):
+                raise ValueError("unsupported collateral/collection")
+            trusted = {collateral: trusted[collateral]}
+        transfer_topic = bytes(Web3.keccak(text='Transfer(address,address,uint256)'))
+        amounts = {}
+        seen = set()
+        for log in receipt['logs']:
+            token = addr(log['address'])
+            if token not in trusted:
+                continue
+            topics = log['topics']
+            if not topics or _hex_bytes(topics[0], 32) != transfer_topic:
+                continue
+            if len(topics) != 3 or log.get('removed', False):
+                raise ValueError("malformed/removed transfer")
+            source, destination = (_hex_bytes(t, 32) for t in topics[1:])
+            if source[:12] != bytes(12) or destination[:12] != bytes(12):
+                raise ValueError("noncanonical transfer address")
+            amount = int.from_bytes(_hex_bytes(log['data'], 32), 'big')
+            if 'transactionHash' in log and _hex_bytes(log['transactionHash'], 32) != tx_hash:
+                raise ValueError("log transaction mismatch")
+            index = _quantity(log['logIndex'])
+            if index in seen:
+                raise ValueError("duplicate transfer log")
+            seen.add(index)
+            if source[12:] == addr(wallet) and amount:
+                raise ValueError("outgoing collateral in redemption receipt")
+            if destination[12:] == addr(wallet) and source[12:] == addr(target):
+                name = trusted[token]
+                amounts[name] = amounts.get(name, 0) + amount
+        if not amounts:
+            raise ValueError("no attributable collateral transfer")
+        evidence.update(status='confirmed', amounts_raw=amounts,
+                        amount=sum(amounts.values()) / 10**6, reason=None)
+    except Exception as exc:
+        # ABI decoders also raise library-specific decoding exceptions. Never
+        # let malformed/unavailable receipt evidence turn into booked income.
+        evidence['reason'] = str(exc)
+    return evidence
+
+
 class Redeemer:
     """Automatically redeem resolved positions to collateral (pUSD/USDC.e)."""
 
-    def __init__(self, private_key: str, wallet_address: str):
+    def __init__(self, private_key: str, wallet_address: str, dry_run: bool = True):
+        self.dry_run = dry_run
         self.private_key = private_key
         self._wallet_address = wallet_address
         # Lazy-init: actual Web3 connection deferred to first use so that
@@ -70,6 +184,10 @@ class Redeemer:
         self._neg_risk_adapter = None
         self._pusd = None
         self._usdc = None
+        self.last_redemption_evidence = _unknown_evidence(None, wallet_address)
+        # In-memory broadcast journal. Unknown and successful sends are never
+        # automatically resent by this instance; durable recovery is external.
+        self._redemption_attempts = {}
 
     def _ensure_connected(self) -> bool:
         """Establish Web3 connection on first use. Returns True if connected."""
@@ -90,7 +208,7 @@ class Redeemer:
             try:
                 candidate = Web3(Web3.HTTPProvider(rpc, request_kwargs={"timeout": 10}))
                 candidate.middleware_onion.inject(ExtraDataToPOAMiddleware, layer=0)
-                if candidate.is_connected():
+                if candidate.eth.chain_id == 137:
                     self._w3 = candidate
                     self._wallet = Web3.to_checksum_address(self._wallet_address)
                     self._ctf = self._w3.eth.contract(
@@ -239,15 +357,33 @@ class Redeemer:
                     f"CTF resolved=True, NegRisk determined={determined}"
                 )
                 return determined, True
-            return False, True
+            # No questionID (Gamma metadata unavailable for older/delisted
+            # markets), so getDetermined can't be queried. The CTF condition is
+            # already resolved (checked above) and the NegRiskAdapter is the
+            # oracle that writes CTF payouts only upon determination — so CTF
+            # resolution implies the market is determined. Treat as redeemable
+            # and let the redeem path (held-balance fallback + simulation) handle
+            # the actual burn; a not-yet-determined market would simply revert.
+            logger.info(
+                f"neg_risk {condition_id[:16]}... has no questionID but CTF is "
+                f"resolved → treating as redeemable (determination implied)"
+            )
+            return True, True
 
         return True, False
 
-    def _get_neg_risk_token_balances(self, condition_id: str, token_id: str = "") -> tuple[int, int]:
+    def _get_neg_risk_token_balances(
+        self, condition_id: str, token_id: str = "", side: str = ""
+    ) -> tuple[int, int]:
         """Query on-chain CTF balances for YES and NO tokens of a NegRisk market.
 
         Uses NegRiskAdapter.getPositionId to derive token IDs, then checks
         CTF.balanceOf for each.
+
+        Falls back to the held token's on-chain balance when the questionID is
+        unavailable (Gamma metadata is missing for older/delisted markets). We
+        only ever buy a single side, so the opposite outcome's balance is 0; the
+        ordering follows ``side`` and is re-validated by simulation before send.
 
         Returns:
             (yes_balance_raw, no_balance_raw) in raw units (1e6 decimals)
@@ -256,7 +392,17 @@ class Redeemer:
             # Look up questionID from gamma API
             neg_info = self._lookup_neg_risk_info(condition_id, token_id=token_id)
             if not neg_info or not neg_info.get("question_id"):
-                logger.warning(f"Cannot find questionID for {condition_id[:16]}...")
+                held = self.get_token_balance(token_id) if token_id else None
+                if held and held > 0 and side.upper() in ("YES", "NO"):
+                    logger.info(
+                        f"questionID unavailable for {condition_id[:16]}... — using held "
+                        f"on-chain balance fallback (side={side.upper()}, {held / 1e6:.6f} shares)"
+                    )
+                    return (held, 0) if side.upper() == "YES" else (0, held)
+                logger.warning(
+                    f"Cannot find questionID for {condition_id[:16]}... and no held-balance "
+                    f"fallback (token_bal={held}, side={side or 'unknown'})"
+                )
                 return 0, 0
 
             qid_bytes = bytes.fromhex(neg_info["question_id"].replace("0x", ""))
@@ -334,6 +480,41 @@ class Redeemer:
             logger.debug(f"Collateral detection failed: {e}")
             return None
 
+    def _validate_neg_risk_ordering(
+        self, cid_bytes: bytes, amounts: list[int], condition_id: str
+    ) -> list[int]:
+        """Return an amounts ordering that does not revert in simulation.
+
+        ``redeemPositions`` burns ``amounts[i]`` of outcome i's tokens, so if the
+        held balance is in the wrong slot the call reverts (we hold 0 of that
+        outcome). Simulate via eth_call; if the given ordering reverts but the
+        swap succeeds, return the swap. If neither simulates cleanly, return the
+        original unchanged (the real send will surface the error).
+        """
+        swapped = [amounts[1], amounts[0]]
+        if swapped == amounts:
+            return amounts  # symmetric (e.g. both zero) — nothing to choose
+        try:
+            self.neg_risk_adapter.functions.redeemPositions(cid_bytes, amounts).call(
+                {"from": self.wallet}
+            )
+            return amounts
+        except Exception as primary_err:
+            try:
+                self.neg_risk_adapter.functions.redeemPositions(cid_bytes, swapped).call(
+                    {"from": self.wallet}
+                )
+                logger.info(
+                    f"NegRisk amounts ordering swapped after simulation for {condition_id[:16]}..."
+                )
+                return swapped
+            except Exception:
+                logger.debug(
+                    f"NegRisk redeem simulation reverted both orderings for "
+                    f"{condition_id[:16]}...: {primary_err}"
+                )
+                return amounts
+
     def _build_and_send_redeem_tx(
         self,
         condition_id: str,
@@ -341,7 +522,8 @@ class Redeemer:
         token_id: str,
         cid_bytes: bytes,
         collateral: str = PUSD,
-    ) -> tuple[bool, float]:
+        side: str = "",
+    ) -> tuple[bool, object]:
         """Build, sign, and send a single redeem transaction.
 
         ``collateral`` selects the ERC-20 collateral for standard CTF redemption
@@ -349,9 +531,16 @@ class Redeemer:
         tokens derived from the collateral passed in, so it must match the
         collateral the tokens were minted against (pUSD for new, USDC.e legacy).
 
-        Returns (success, tx_hash_or_zero).  Does NOT recurse.
+        Returns (evidence_confirmed, tx_hash_or_zero). Does NOT recurse.
         """
+        if getattr(self, "dry_run", True):
+            return False, 0.0
         # Pre-flight balance checks before fetching nonce/gas (avoid wasted RPCs)
+        if condition_id.lower() in self._redemption_attempts:
+            self.last_redemption_evidence = dict(self._redemption_attempts[condition_id.lower()])
+            return False, 0.0
+        if _hex_bytes(condition_id, 32) != cid_bytes:
+            raise ValueError('condition argument mismatch')
         if not neg_risk and token_id:
             bal = self.get_token_balance(token_id)
             if bal is None:
@@ -362,11 +551,19 @@ class Redeemer:
                 return False, 0.0
 
         if neg_risk:
-            yes_bal, no_bal = self._get_neg_risk_token_balances(condition_id, token_id=token_id)
+            yes_bal, no_bal = self._get_neg_risk_token_balances(
+                condition_id, token_id=token_id, side=side
+            )
             if yes_bal == 0 and no_bal == 0:
                 logger.info(f"No tokens to redeem for {condition_id[:16]}...")
                 return False, 0.0
             amounts = [yes_bal, no_bal]
+            # The amounts ordering follows the tracked side / derived balances.
+            # When it came from the held-balance fallback the YES/NO index could
+            # be flipped for this market, so simulate first and swap on revert —
+            # avoids spending gas on a doomed tx.
+            amounts = self._validate_neg_risk_ordering(cid_bytes, amounts, condition_id)
+            yes_bal, no_bal = amounts
             logger.info(
                 f"🔄 NegRisk redeem {condition_id[:16]}... "
                 f"amounts=[YES={yes_bal / 1e6:.6f}, NO={no_bal / 1e6:.6f}]"
@@ -398,10 +595,35 @@ class Redeemer:
                 "chainId": 137,
             })
 
+        if getattr(self, "dry_run", True):
+            return False, 0.0
         signed = self.w3.eth.account.sign_transaction(tx, self.private_key)
-        tx_hash = self.w3.eth.send_raw_transaction(signed.raw_transaction)
-        receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash, timeout=90)
-        return receipt.status == 1, tx_hash
+        if getattr(self, "dry_run", True):
+            return False, 0.0
+        # Journal BEFORE send: RPC timeouts can mean accepted-but-response-lost.
+        # The deterministic signed hash survives even that ambiguous outcome.
+        tx_hash = Web3.keccak(signed.raw_transaction)
+        key = condition_id.lower()
+        evidence = _unknown_evidence(condition_id, self.wallet, 'broadcast outcome unknown')
+        evidence['tx_hash'] = '0x' + bytes(tx_hash).hex()
+        self.last_redemption_evidence = evidence
+        self._redemption_attempts[key] = evidence
+        try:
+            returned_hash = self.w3.eth.send_raw_transaction(signed.raw_transaction)
+            if _hex_bytes(returned_hash, 32) != bytes(tx_hash):
+                raise ValueError('broadcast hash mismatch')
+            receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash, timeout=90)
+            evidence = parse_redemption_receipt(
+                receipt, {**tx, 'hash': tx_hash}, wallet=self.wallet,
+                condition_id=condition_id, neg_risk=neg_risk,
+            )
+            self.last_redemption_evidence = evidence
+            self._redemption_attempts[key] = evidence
+            return evidence['status'] == 'confirmed', tx_hash
+        except Exception as exc:
+            evidence['reason'] = str(exc)
+            logger.warning('Redemption requires reconciliation (tx %s): %s', evidence['tx_hash'], exc)
+            return False, tx_hash
 
     def _collateral_balance(self) -> int:
         """Return total collateral balance (pUSD + USDC.e) in raw units."""
@@ -409,116 +631,50 @@ class Redeemer:
         usdc_bal = self.usdc.functions.balanceOf(self.wallet).call()
         return pusd_bal + usdc_bal
 
-    def redeem(self, condition_id: str, neg_risk: bool = False, token_id: str = "") -> float:
-        """Redeem resolved position. Returns collateral amount redeemed.
+    def redeem(self, condition_id: str, neg_risk: bool = False, token_id: str = "", side: str = "") -> float:
+        """Return only receipt-attributed collateral units; unknown evidence pays 0.
 
-        For standard markets the conditional tokens may have been minted against
-        pUSD (current) or legacy USDC.e — CTF.redeemPositions only burns tokens
-        derived from the collateral it is called with. We first detect the
-        correct collateral with read-only calls (no gas) and send a single
-        targeted redeem; only if detection is inconclusive do we fall back to
-        trying both. As a last resort (e.g. a mis-classified neg_risk market)
-        we try the NegRiskAdapter.
-
-        Wrapped in a guard so a transient balance-RPC failure returns 0.0
-        rather than aborting the caller's whole redemption cycle.
+        No wallet balance deltas or automatic fallback broadcasts. A condition
+        already broadcast by this instance requires external reconciliation;
+        repeated calls return zero rather than booking the same payout twice.
+        The journal is not durable across process restarts.
         """
-        if not self._ensure_connected():
+        if getattr(self, "dry_run", True):
+            self.last_redemption_evidence = _unknown_evidence(condition_id, self._wallet_address, 'dry run')
             return 0.0
+        prior = self._redemption_attempts.get(condition_id.lower())
+        if prior is not None:
+            self.last_redemption_evidence = dict(prior)
+            return 0.0
+        self.last_redemption_evidence = _unknown_evidence(condition_id, self._wallet_address)
         try:
-            cid_bytes = bytes.fromhex(condition_id.replace("0x", ""))
-            return self._redeem_impl(condition_id, neg_risk, token_id, cid_bytes)
-        except Exception as e:
-            logger.error(f"❌ Redeem error for {condition_id[:16]}...: {e}")
+            cid_bytes = _hex_bytes(condition_id, 32)
+            if not self._ensure_connected():
+                return 0.0
+            return self._redeem_impl(condition_id, neg_risk, token_id, cid_bytes, side)
+        except Exception as exc:
+            self.last_redemption_evidence['reason'] = str(exc)
+            logger.error("Redeem error for %s: %s", condition_id[:16], exc)
             return 0.0
 
     def _redeem_impl(
-        self, condition_id: str, neg_risk: bool, token_id: str, cid_bytes: bytes
+        self, condition_id: str, neg_risk: bool, token_id: str, cid_bytes: bytes, side: str = ""
     ) -> float:
-        """Core redemption logic — see redeem(). May raise on RPC failure."""
-
-        # ── neg_risk markets: single path via NegRiskAdapter ──
-        if neg_risk:
-            bal_before = self._collateral_balance()
-            try:
-                success, tx_hash = self._build_and_send_redeem_tx(
-                    condition_id, neg_risk=True, token_id=token_id, cid_bytes=cid_bytes
-                )
-            except Exception as e:
-                logger.error(f"❌ Redeem error for {condition_id[:16]}...: {e}")
-                return 0.0
-            if success:
-                redeemed = (self._collateral_balance() - bal_before) / 1e6
-                logger.info(
-                    f"💰 Redeemed {condition_id[:16]}... → +${redeemed:.4f} "
-                    f"(tx: {tx_hash.hex()[:16]}...)"
-                )
-                return redeemed
-            logger.warning(f"⚠️ Redeem reverted for {condition_id[:16]}...")
+        """One explicitly selected redemption path, never speculative retries."""
+        if getattr(self, "dry_run", True):
             return 0.0
-
-        # ── standard markets: detect collateral via read-only calls, then
-        # send a single targeted redeem. Fall back to trying both only when
-        # detection is inconclusive (no balance found / probe failed). ──
-        detected = self._detect_standard_collateral(cid_bytes, token_id=token_id)
-        if detected:
-            candidates = [("pUSD" if detected == PUSD else "USDC.e", detected)]
-        else:
-            logger.debug(f"Collateral undetermined for {condition_id[:16]}..., trying both")
-            candidates = [("pUSD", PUSD), ("USDC.e", USDC_E)]
-
-        for collateral_name, collateral in candidates:
-            bal_before = self._collateral_balance()
-            try:
-                success, tx_hash = self._build_and_send_redeem_tx(
-                    condition_id, neg_risk=False, token_id=token_id,
-                    cid_bytes=cid_bytes, collateral=collateral,
-                )
-            except Exception as e:
-                logger.error(f"❌ Redeem error ({collateral_name}) for {condition_id[:16]}...: {e}")
-                continue
-            if not success:
-                logger.debug(f"{collateral_name} redeem reverted for {condition_id[:16]}..., trying next")
-                continue
-            redeemed = (self._collateral_balance() - bal_before) / 1e6
-            if redeemed > 1e-6:
-                logger.info(
-                    f"💰 Redeemed ({collateral_name}) {condition_id[:16]}... "
-                    f"→ +${redeemed:.4f} (tx: {tx_hash.hex()[:16]}...)"
-                )
-                return redeemed
-            # Redeem succeeded but paid $0. If the held tokens were burned the
-            # position is now cleared (we held the losing side) — stop here.
-            # If tokens remain, they use a different collateral — try the next.
-            if token_id:
-                remaining = self.get_token_balance(token_id)
-                if remaining == 0:
-                    logger.info(f"Redeemed {condition_id[:16]}... (losing side, $0 payout)")
-                    return 0.0
-            logger.debug(
-                f"{collateral_name} redeem paid $0 but tokens remain for "
-                f"{condition_id[:16]}..., trying alternate collateral"
-            )
-
-        # ── last resort: market may actually be neg_risk ──
-        logger.debug(f"Standard redeem failed for {condition_id[:16]}..., trying NegRisk adapter")
-        bal_before = self._collateral_balance()
-        try:
-            success2, tx_hash2 = self._build_and_send_redeem_tx(
-                condition_id, neg_risk=True, token_id=token_id, cid_bytes=cid_bytes
-            )
-            if success2:
-                redeemed = (self._collateral_balance() - bal_before) / 1e6
-                logger.info(
-                    f"💰 Redeemed (NegRisk fallback) {condition_id[:16]}... "
-                    f"→ +${redeemed:.4f} (tx: {tx_hash2.hex()[:16]}...)"
-                )
-                return redeemed
-        except Exception as e2:
-            logger.warning(f"NegRisk fallback also failed: {e2}")
-
-        logger.warning(f"⚠️ Redeem reverted for {condition_id[:16]}...")
-        return 0.0
+        collateral = PUSD
+        if not neg_risk:
+            collateral = self._detect_standard_collateral(cid_bytes, token_id=token_id)
+            if collateral is None:
+                self.last_redemption_evidence['reason'] = 'collateral undetermined; no broadcast'
+                return 0.0
+        self._build_and_send_redeem_tx(
+            condition_id, neg_risk=neg_risk, token_id=token_id,
+            cid_bytes=cid_bytes, collateral=collateral, side=side,
+        )
+        evidence = self.last_redemption_evidence
+        return float(evidence['amount']) if evidence['status'] == 'confirmed' else 0.0
 
     def check_and_redeem_all(self, positions: list[dict]) -> list[dict]:
         """Check all positions and redeem any that are resolved.
@@ -542,7 +698,9 @@ class Redeemer:
 
             market_id = pos.get("market_id", cid[:16])
             logger.info(f"🔄 Attempting redemption for {market_id} (neg_risk={is_neg_risk})")
-            amount = self.redeem(cid, neg_risk=is_neg_risk, token_id=token_id)
+            amount = self.redeem(
+                cid, neg_risk=is_neg_risk, token_id=token_id, side=pos.get("side", "")
+            )
             results.append({
                 "market_id": market_id,
                 "condition_id": cid,

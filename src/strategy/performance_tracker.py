@@ -1,15 +1,9 @@
 """
 Performance Tracker + Adaptive Strategy Adjuster
 
-Records every closed trade, computes rolling metrics, and nudges
-strategy parameters based on real P&L outcomes.
-
-Adjustment rules (evaluated every EVAL_EVERY closed trades):
-  - Win rate ≥ 60% AND avg_pnl > 0      → expand (kelly ×1.1, min_edge ×0.9)
-  - Win rate ≤ 40% OR avg_pnl_per_trade < -0.30  → contract (kelly ×0.8, min_edge ×1.2)
-  - Otherwise                             → hold
-
-Parameters are clamped to safe ranges to avoid runaway adjustments.
+Records closed-trade observations. Legacy records may be estimated rather than
+execution-verified; automatic parameter tuning is disabled until a verified
+ledger and out-of-sample calibration are available.
 """
 
 import json
@@ -38,10 +32,18 @@ class ClosedTrade:
     entry_price: float
     exit_price: float
     size_usdc: float
-    realized_pnl: float       # USDC
+    realized_pnl: float       # Units given by accounting_currency, if known
     realized_pnl_pct: float   # fraction
     exit_reason: str
     closed_at: float = 0.0
+    verification: str = "unverified"
+    order_id: str = ""
+    trade_ids: list[str] | None = None
+    transaction_hash: str = ""
+    fees_usdc: float | None = None
+    accounting_currency: str | None = None
+    verification_scope: str | None = None
+    evidence_ref: str | None = None
 
     def __post_init__(self):
         if self.closed_at == 0.0:
@@ -53,31 +55,32 @@ class ClosedTrade:
 
 
 class PerformanceTracker:
-    def __init__(self):
+    def __init__(self, history_file=None):
+        self.history_file = Path(history_file) if history_file is not None else HISTORY_FILE
         self._history: list[ClosedTrade] = []
         self._load()
 
     # ─── Persistence ──────────────────────────────────────────
     def _load(self):
         try:
-            if HISTORY_FILE.exists():
-                data = json.loads(HISTORY_FILE.read_text())
+            if self.history_file.exists():
+                data = json.loads(self.history_file.read_text())
                 self._history = [ClosedTrade(**t) for t in data]
                 logger.info(f"📂 Loaded {len(self._history)} historical trades")
         except Exception as e:
-            logger.warning(f"Could not load trade history: {e}")
+            raise RuntimeError("Trade history unreadable; refusing to overwrite it") from e
 
     def _save(self):
         try:
-            HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+            self.history_file.parent.mkdir(parents=True, exist_ok=True)
             payload = json.dumps([asdict(t) for t in self._history], indent=2)
-            tmp_path = HISTORY_FILE.with_suffix(".tmp")
+            tmp_path = self.history_file.with_suffix(".tmp")
             with open(tmp_path, "w", encoding="utf-8") as f:
                 f.write(payload)
             # Atomic replace to avoid partial writes on crash
-            os.replace(tmp_path, HISTORY_FILE)
+            os.replace(tmp_path, self.history_file)
         except Exception as e:
-            logger.warning(f"Could not save trade history: {e}")
+            raise RuntimeError("Trade history persistence failed") from e
 
     # ─── Recording ────────────────────────────────────────────
     def record_close(self, trade: ClosedTrade):
@@ -86,13 +89,16 @@ class PerformanceTracker:
         result = "✅ WIN" if trade.is_win else "❌ LOSS"
         logger.info(
             f"📊 Trade closed [{result}] {trade.market_id} {trade.side} | "
-            f"P&L: {trade.realized_pnl:+.2f} USDC ({trade.realized_pnl_pct:+.1%}) | "
+            f"P&L: {trade.realized_pnl:+.2f} {trade.accounting_currency or 'unspecified currency'} "
+            f"({trade.realized_pnl_pct:+.1%}) | Scope: {trade.verification_scope or 'unspecified'} | "
             f"Reason: {trade.exit_reason}"
         )
 
     # ─── Metrics ──────────────────────────────────────────────
     def rolling_metrics(self, window: int = ROLLING_WINDOW) -> dict:
-        recent = self._history[-window:] if len(self._history) >= window else self._history
+        verified = [t for t in self._history if t.verification == "verified"
+                    and (t.trade_ids or t.transaction_hash) and t.fees_usdc is not None]
+        recent = verified[-window:]
         if not recent:
             return {}
 
@@ -123,59 +129,9 @@ class PerformanceTracker:
 
     # ─── Adaptive Adjustment ──────────────────────────────────
     def suggest_adjustments(self, current: dict) -> dict | None:
-        """
-        Returns updated param dict if adjustment needed, else None.
+        # Historical records include inferred closes and cleanup events. Until a
+        # verified fill-ledger calibration is available, never auto-expand risk.
+        return None
 
-        current = {
-          "kelly_fraction": float,
-          "min_edge": float,
-          "max_position_usdc": float,
-        }
-        """
-        m = self.rolling_metrics()
-        if not m or m["n_trades"] < 3:
-            return None
-
-        win_rate = m["win_rate"]
-        avg_pnl  = m["avg_pnl"]
-
-        kelly   = current["kelly_fraction"]
-        edge    = current["min_edge"]
-        max_pos = current["max_position_usdc"]
-
-        action = "hold"
-
-        if win_rate >= 0.60 and avg_pnl > 0:
-            # Performing well → expand carefully
-            kelly   = min(kelly * 1.10, KELLY_MAX)
-            edge    = max(edge  * 0.90, EDGE_MIN)
-            max_pos = min(max_pos * 1.10, POS_MAX)
-            action  = "expand"
-
-        elif win_rate <= 0.40 or avg_pnl < -0.30:
-            # Underperforming → pull back
-            kelly   = max(kelly * 0.80, KELLY_MIN)
-            edge    = min(edge  * 1.20, EDGE_MAX)
-            max_pos = max(max_pos * 0.85, POS_MIN)
-            action  = "contract"
-
-        if action == "hold":
-            logger.info(
-                f"📈 Performance check: win={win_rate:.0%} avg_pnl={avg_pnl:+.2f} "
-                f"Sharpe={m['sharpe']:.2f} → strategy UNCHANGED"
-            )
-            return None
-
-        new_params = {
-            "kelly_fraction":    round(kelly, 4),
-            "min_edge":          round(edge, 4),
-            "max_position_usdc": round(max_pos, 2),
-        }
-        logger.info(
-            f"⚙️  Strategy AUTO-ADJUST [{action}] | "
-            f"win={win_rate:.0%} avg_pnl={avg_pnl:+.2f} Sharpe={m['sharpe']:.2f}\n"
-            f"   kelly: {current['kelly_fraction']:.3f}→{new_params['kelly_fraction']:.3f} | "
-            f"min_edge: {current['min_edge']:.3f}→{new_params['min_edge']:.3f} | "
-            f"max_pos: {current['max_position_usdc']:.1f}→{new_params['max_position_usdc']:.1f}"
-        )
-        return new_params
+    # Automatic parameter tuning intentionally removed. It must not be
+    # re-enabled until execution-verified, out-of-sample calibration exists.

@@ -3,17 +3,20 @@ polymarket:
   dry_run: false  # Live mode, authorized by Alfie on 2026-03-08
 
 bayesian:
-  prior_weight: 0.95  # Nearly full trust in market price as prior; only strong LLM signals produce edge
+  prior_weight: 0.95  # Conservative replacement-mixture market weight; NOT sequential likelihood evidence
+  max_prediction_age_s: 1800
   min_observations: 1
   min_confidence: 0.5   # Skip opening if average LLM confidence is below this (prevents default p̂=0.05 noise bets)
 
 strategy:
+  auto_tune: false  # Requires verified executions and out-of-sample calibration
   min_edge: 0.05        # Raised to 5% to reduce noisy signals
   kelly_fraction: 0.25
   max_position_usdc: 5  # Max $5 per position
   max_portfolio_usdc: 29.00  # Available balance after deposit
 
 risk:
+  max_event_exposure_usdc: 5  # Correlated markets share this cap; unknown events grouped conservatively
   max_daily_loss_usdc: 5          # Max daily loss $5
   max_market_concentration: 0.3   # Single market <= 30% of total capital
   max_loss_per_market_usdc: 8     # No new entries if realized loss per market exceeds $8
@@ -22,6 +25,7 @@ lmsr:
   b: 100000
 
 position:
+  min_entry_hours: 4.0  # At least two hours beyond forced-exit window
   profit_target_pct: 0.18    # Take profit when price moves 18% in favorable direction (reduces churn)
   near_ceiling_price: 0.98   # Take profit when effective price >= this (remaining upside too small to justify waiting)
   stop_loss_pct: 0.25        # Stop loss at 25% (leave room for event market volatility)
@@ -33,6 +37,8 @@ position:
   exit_cooldown_hours: 4          # Cooldown 4h after any close before re-entering the same market
 
 trading:
+  auto_redeem: true  # Receipt evidence required; uncertain attempts remain quarantined
+  allow_new_entries: true  # Live entries enabled; all reconciliation/risk gates remain active
   loop_interval_s: 15
   ban_sports_esports: true  # Filter out sports/esports markets (true = enabled)
 

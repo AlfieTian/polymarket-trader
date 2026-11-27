@@ -57,6 +57,7 @@ class Market:
     status: MarketStatus
     category: str = ""
     description: str = ""
+    event_id: str = ""  # Shared event identity for correlated-exposure limits.
     sports_market_type: str = ""  # non-empty = sports/esports market (moneyline/spreads/etc)
 
     @property
@@ -552,6 +553,7 @@ class PolymarketClient:
                 status=status,
                 category=item.get("category", ""),
                 description=item.get("description", ""),
+                event_id=str(item.get("eventId") or next((e.get("id") for e in (item.get("events") or []) if isinstance(e, dict) and e.get("id")), "")),
                 sports_market_type=item.get("sportsMarketType", "") or "",
             )
         except (KeyError, ValueError, json.JSONDecodeError) as e:

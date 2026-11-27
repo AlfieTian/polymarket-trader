@@ -12,10 +12,19 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
+from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_CEILING
 
 import httpx
 
 logger = logging.getLogger(__name__)
+
+# Polymarket v2 exchange contracts that settle SELLs of conditional tokens.
+# A SELL is rejected ("not enough balance / allowance ... allowance: 0") unless
+# the wallet has run ERC-1155 setApprovalForAll for the matching operator.
+# Standard markets route through the CTF Exchange; neg-risk through the Neg Risk
+# CTF Exchange. Set these via scripts/fix_ctf_approval.py.
+CTF_EXCHANGE_V2 = "0xE111180000d2663C0091e4f400237545B87B996B"
+NEG_RISK_CTF_EXCHANGE_V2 = "0xe2222d279d744050d28e00520010520000310F59"
 
 
 class OrderSide(str, Enum):
@@ -44,6 +53,13 @@ class Order:
     filled_avg_price: float = 0.0
     created_at: float = field(default_factory=time.time)
     dry_run: bool = False
+    error_reason: str = ""  # set on FAILED orders: "allowance" for missing approval, else ""
+    submission_state: str = "not_submitted"  # not_submitted / unknown / accepted / rejected
+    fill_quantity_known: bool = False  # certainty of the latest cumulative snapshot
+
+    def __post_init__(self):
+        if self.dry_run:
+            self.fill_quantity_known = True
 
     @property
     def is_active(self) -> bool:
@@ -156,53 +172,46 @@ class CLOBExecutor:
 
     def _reset_web3(self):
         """Reset Web3 connection (call after SSL/connection errors)."""
+        if hasattr(self, "_rpc_pool"):
+            self._rpc_pool.fail()
         self._w3 = None
         self._w3_checked_at = 0.0
+        self._ctf_contract = self._pusd_contract = self._usdc_e_contract = None
 
     def _ensure_web3(self):
         """Lazily initialize Web3 + contract instances for on-chain reads."""
         if hasattr(self, "_w3") and self._w3 is not None:
             # Verify connection is still alive at most once per 60s
-            now = time.time()
+            now = time.monotonic()
             last_check = getattr(self, "_w3_checked_at", 0.0)
             if now - last_check > 60:
                 try:
-                    self._w3.eth.block_number  # lightweight liveness check
+                    if self._w3.eth.chain_id != 137:
+                        raise ValueError("Unexpected RPC chain")
                     self._w3_checked_at = now
                 except Exception:
                     logger.debug("Web3 connection lost, reconnecting...")
-                    self._w3 = None
+                    self._reset_web3()
         if hasattr(self, "_w3") and self._w3 is not None:
             return
         from web3 import Web3
-        from web3.middleware import ExtraDataToPOAMiddleware
+        from .rpc_health import PolygonRPCPool
 
         CTF_ADDRESS = "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045"
-        CTF_ABI = [{"inputs":[{"name":"account","type":"address"},{"name":"id","type":"uint256"}],"name":"balanceOf","outputs":[{"name":"","type":"uint256"}],"stateMutability":"view","type":"function"}]
+        CTF_ABI = [
+            {"inputs":[{"name":"account","type":"address"},{"name":"id","type":"uint256"}],"name":"balanceOf","outputs":[{"name":"","type":"uint256"}],"stateMutability":"view","type":"function"},
+            {"inputs":[{"name":"owner","type":"address"},{"name":"operator","type":"address"}],"name":"isApprovedForAll","outputs":[{"name":"","type":"bool"}],"stateMutability":"view","type":"function"},
+        ]
         # pUSD: Polymarket's new collateral token (replaced USDC.e)
         PUSD_ADDRESS = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
         PUSD_ABI = [{"inputs":[{"name":"account","type":"address"}],"name":"balanceOf","outputs":[{"name":"","type":"uint256"}],"stateMutability":"view","type":"function"}]
         # Legacy USDC.e — check as fallback in case funds haven't been migrated
         USDC_E_ADDRESS = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
         USDC_E_ABI = [{"inputs":[{"name":"account","type":"address"}],"name":"balanceOf","outputs":[{"name":"","type":"uint256"}],"stateMutability":"view","type":"function"}]
-        # Primary RPC; fallback list in case of SSL/403 issues
-        RPC_LIST = [
-            "https://polygon-rpc.com",
-            "https://polygon-bor-rpc.publicnode.com",
-        ]
-        self._w3 = None
-        for rpc in RPC_LIST:
-            try:
-                candidate = Web3(Web3.HTTPProvider(rpc, request_kwargs={"timeout": 10}))
-                candidate.middleware_onion.inject(ExtraDataToPOAMiddleware, layer=0)
-                if candidate.is_connected():
-                    self._w3 = candidate
-                    logger.debug(f"Web3 connected via {rpc}")
-                    break
-            except Exception as e:
-                logger.debug(f"RPC {rpc} failed: {e}")
-        if self._w3 is None:
-            raise RuntimeError("All Polygon RPC endpoints unavailable")
+        if not hasattr(self, "_rpc_pool"):
+            self._rpc_pool = PolygonRPCPool()
+        self._w3 = self._rpc_pool.connect()
+        self._w3_checked_at = time.monotonic()
         self._ctf_contract = self._w3.eth.contract(
             address=Web3.to_checksum_address(CTF_ADDRESS), abi=CTF_ABI
         )
@@ -212,6 +221,21 @@ class CLOBExecutor:
         self._usdc_e_contract = self._w3.eth.contract(
             address=Web3.to_checksum_address(USDC_E_ADDRESS), abi=USDC_E_ABI
         )
+
+    def _rpc_read(self, read):
+        """Retry a failed *read* on the other endpoint, never a transaction.
+
+        Two attempts maximum; failed endpoints cool down across calls. HTTP
+        timeouts are finite and provider-level retries are disabled.
+        """
+        for attempt in range(2):
+            try:
+                self._ensure_web3()
+                return read()
+            except Exception:
+                self._reset_web3()
+                if attempt == 1:
+                    raise
 
     def _onchain_usdc_balance(self, fail_closed: bool = True) -> float | None:
         """Read spendable collateral balance directly from Polygon chain.
@@ -224,15 +248,14 @@ class CLOBExecutor:
         """
         try:
             from web3 import Web3
-            self._ensure_web3()
             wallet = Web3.to_checksum_address(self.wallet_address)
-            pusd_raw = self._pusd_contract.functions.balanceOf(wallet).call()
+            pusd_raw = self._rpc_read(lambda: self._pusd_contract.functions.balanceOf(wallet).call())
             balance = pusd_raw / 1e6
             logger.info(f"🔍 On-chain spendable collateral: pUSD=${balance:.4f}")
         except Exception as e:
-            logger.warning(f"On-chain pUSD balance check failed: {e}")
+            logger.warning("On-chain pUSD balance check failed (%s)", type(e).__name__)
             self._reset_web3()  # Force reconnect next call
-            return 0.0 if fail_closed else None
+            return None  # Unknown is never evidence of zero, including BUY checks.
 
         # USDC.e lookup is informational only (a stale-balance warning). A failure
         # here must NOT fail-close the BUY check — the pUSD balance above stands.
@@ -245,11 +268,11 @@ class CLOBExecutor:
                     f"on the v2 CLOB. Migrate it to pUSD to make it usable."
                 )
         except Exception as e:
-            logger.debug(f"USDC.e (informational) balance check failed: {e}")
+            logger.debug("USDC.e (informational) balance check failed (%s)", type(e).__name__)
 
         return balance
 
-    def _onchain_token_balance(self, token_id: str) -> float:
+    def _onchain_token_balance(self, token_id: str) -> float | None:
         """Check on-chain ERC-1155 conditional token balance via CTF contract.
 
         Polymarket's CLOB balance-allowance API is unreliable for conditional tokens
@@ -258,17 +281,46 @@ class CLOBExecutor:
         """
         try:
             from web3 import Web3
-            self._ensure_web3()
-
             wallet = Web3.to_checksum_address(self.wallet_address)
-            raw = self._ctf_contract.functions.balanceOf(wallet, int(token_id)).call()
+            token = int(token_id)
+            raw = self._rpc_read(lambda: self._ctf_contract.functions.balanceOf(wallet, token).call())
             shares = raw / 1e6
             logger.info(f"🔍 On-chain balance for {token_id[:16]}...: raw={raw}, shares={shares:.4f}")
             return shares
         except Exception as e:
-            logger.warning(f"On-chain token balance check failed for {token_id[:12]}...: {e}")
+            logger.warning("On-chain token balance check failed (%s)", type(e).__name__)
             self._reset_web3()  # Force reconnect next call
-            return float("inf")  # fail open so the CLOB handles rejection
+            return None  # RPC failure is unknown, not proof of zero inventory.
+
+    def _onchain_ctf_approved(self, operator: str) -> bool | None:
+        """Return whether the wallet has ERC-1155 setApprovalForAll for ``operator``.
+
+        Returns None if the probe itself failed (RPC down) — callers must treat
+        None as "unknown", never as "not approved", to avoid false alarms.
+        """
+        try:
+            from web3 import Web3
+            wallet = Web3.to_checksum_address(self.wallet_address)
+            operator_address = Web3.to_checksum_address(operator)
+            return bool(self._rpc_read(lambda:
+                self._ctf_contract.functions.isApprovedForAll(wallet, operator_address).call()
+            ))
+        except Exception as e:
+            logger.warning("isApprovedForAll probe failed (%s)", type(e).__name__)
+            self._reset_web3()
+            return None
+
+    def sell_approval_missing(self, neg_risk: bool = False) -> bool:
+        """True ONLY when we positively confirm the exchange lacks ERC-1155
+        approval to transfer this wallet's conditional tokens — i.e. every SELL
+        of them will be rejected with 'allowance: 0' until setApprovalForAll is
+        run. Returns False when approved OR when the probe was inconclusive, so
+        a transient RPC failure never parks a healthy position.
+        """
+        if self.dry_run or not self.wallet_address:
+            return False
+        operator = NEG_RISK_CTF_EXCHANGE_V2 if neg_risk else CTF_EXCHANGE_V2
+        return self._onchain_ctf_approved(operator) is False
 
     def has_sufficient_balance(
         self,
@@ -289,59 +341,94 @@ class CLOBExecutor:
             needed = size * price
             # Use on-chain spendable pUSD balance as source of truth
             available = self._onchain_usdc_balance(fail_closed=True)
-            if available + 1e-9 < needed:
+            if available is None or not math.isfinite(available) or available < needed:
                 logger.info(
                     f"⏭️  Order skipped: on-chain collateral balance "
-                    f"${available:.4f} < needed ${needed:.4f}"
+                    f"{available!r} < needed ${needed:.4f}"
                 )
                 return False
             return True
 
         # SELL: use on-chain CTF balance (CLOB conditional balance is unreliable)
         if not token_id:
-            return True  # no token_id to check; let CLOB handle it
+            return False  # Cannot prove that the requested tokens are held.
 
         available = self._onchain_token_balance(token_id)
-        logger.info(f"🔍 SELL balance check: available={available:.4f}, needed={size:.4f}, token_id={token_id[:16]}...")
-        if available + 1e-9 < size:
+        logger.info(f"SELL balance check: available={available!r}, needed={size:.4f}, token_id={token_id[:16]}...")
+        if available is None or not math.isfinite(available) or available < size:
             logger.warning(
                 f"⏭️  Order skipped: on-chain token balance "
-                f"{available:.4f} < needed {size:.4f} shares"
+                f"{available!r} < needed {size:.4f} shares"
             )
             return False
         return True
 
-    def _cancel_existing_orders(self, token_id: str):
-        """Cancel all open orders for a given token_id to free locked collateral."""
-        if self.dry_run or not self._clob_client:
-            return
-        try:
-            from py_clob_client_v2 import OrderPayload
+    @staticmethod
+    def _cancel_confirmed(response, order_id: str) -> bool:
+        """Only explicit per-order cancellation acknowledgement is success."""
+        if not isinstance(response, dict) or response.get("success") is False:
+            return False
+        rejected = response.get("not_canceled", response.get("not_cancelled", {}))
+        if not isinstance(rejected, (dict, list)) or order_id in rejected:
+            return False
+        cancelled = response.get("canceled", response.get("cancelled", []))
+        return isinstance(cancelled, list) and order_id in cancelled
 
+    def _cancel_remote_ids(self, order_ids: list[str]) -> set[str]:
+        if self.dry_run or not self._clob_client:
+            return set()
+        confirmed = set()
+        try:
+            response = self._clob_client.cancel_orders(order_ids)
+            confirmed = {oid for oid in order_ids if self._cancel_confirmed(response, oid)}
+        except Exception as exc:
+            logger.warning("Bulk cancellation failed: %s", exc)
+        from py_clob_client_v2 import OrderPayload
+        for oid in order_ids:
+            if oid in confirmed:
+                continue
+            try:
+                if self.dry_run:
+                    break
+                response = self._clob_client.cancel_order(OrderPayload(orderID=oid))
+                if self._cancel_confirmed(response, oid):
+                    confirmed.add(oid)
+            except Exception as exc:
+                logger.warning("Cancellation failed for %s: %s", oid, exc)
+        for oid in confirmed:
+            if oid in self._orders:
+                self._orders[oid].status = OrderStatus.CANCELLED
+                # A cancel ACK proves removal, not the final cumulative fill quantity.
+                self._orders[oid].fill_quantity_known = False
+        return confirmed
+
+    def _cancel_existing_orders(self, token_id: str) -> bool:
+        """Fail closed: a replacement requires confirmed cancellation of predecessors."""
+        if self.dry_run:
+            return True
+        if not self._clob_client:
+            return False
+        try:
             orders = self._clob_client.get_open_orders()
             if not isinstance(orders, list):
-                return
-            stale = [
-                o for o in orders
-                if o.get("asset_id") == token_id
-                and str(o.get("status") or o.get("state") or "").upper() in self._LIVE_ORDER_STATUSES
-            ]
-            if not stale:
-                return
-            stale_ids = [o["id"] for o in stale]
-            logger.info(f"🗑️  Cancelling {len(stale_ids)} stale order(s) for token {token_id[:16]}...")
-            try:
-                self._clob_client.cancel_orders(stale_ids)
-            except Exception:
-                # Fallback: cancel one by one
-                for oid in stale_ids:
-                    try:
-                        self._clob_client.cancel_order(OrderPayload(orderID=oid))
-                    except Exception as ce:
-                        logger.warning(f"Failed to cancel order {oid[:16]}...: {ce}")
-            logger.info(f"✅ Cancelled {len(stale_ids)} stale order(s)")
-        except Exception as e:
-            logger.warning(f"Cancel existing orders failed (non-fatal): {e}")
+                return False
+            ids = []
+            for order in orders:
+                if not isinstance(order, dict):
+                    return False
+                if str(order.get("asset_id", "")) != token_id:
+                    continue
+                status = str(order.get("status") or order.get("state") or "").upper()
+                if status in {"CANCELLED", "CANCELED", "FILLED", "MATCHED", "FAILED", "REJECTED"}:
+                    continue
+                oid = order.get("id") or order.get("orderID")
+                if not oid:
+                    return False
+                ids.append(str(oid))
+            return not ids or self._cancel_remote_ids(ids) == set(ids)
+        except Exception as exc:
+            logger.warning("Cannot confirm cancellation of existing orders: %s", exc)
+            return False
 
     def get_live_orders(self) -> list[dict]:
         """Fetch currently live/open orders directly from CLOB."""
@@ -350,12 +437,12 @@ class CLOBExecutor:
 
         self._init_clob_client()
         if not self._clob_client:
-            return []
+            raise RuntimeError("Remote order inventory unavailable")
 
         try:
             orders = self._clob_client.get_open_orders()
             if not isinstance(orders, list):
-                return []
+                raise RuntimeError("Malformed remote order inventory")
             result = []
             for order in orders:
                 status = str(order.get("status") or order.get("state") or "").upper()
@@ -363,8 +450,28 @@ class CLOBExecutor:
                     result.append(order)
             return result
         except Exception as e:
-            logger.warning(f"Failed to fetch live CLOB orders: {e}")
-            return []
+            raise RuntimeError("Remote order inventory query failed") from e
+
+    def _require_no_existing_orders(self, token_id: str) -> None:
+        """Read-only preflight: never cancel an existing order to make room."""
+        if self.dry_run:
+            return
+        if self._clob_client is None:
+            raise ValueError("client_unavailable")
+        orders = self._clob_client.get_open_orders()
+        if not isinstance(orders, list):
+            raise ValueError("order_inventory_unavailable")
+        for existing in orders:
+            if not isinstance(existing, dict):
+                raise ValueError("order_inventory_unavailable")
+            asset = existing.get("asset_id") or existing.get("token_id")
+            if not asset:
+                raise ValueError("order_inventory_unavailable")
+            if str(asset) != str(token_id):
+                continue
+            status = str(existing.get("status") or existing.get("state") or "").upper()
+            if status not in {"CANCELLED", "CANCELED", "FILLED", "MATCHED", "FAILED", "REJECTED"}:
+                raise ValueError("existing_active_order")
 
     def cancel_all_live_orders(self) -> int:
         """Cancel all live remote orders to reconcile after crashes/restarts."""
@@ -379,37 +486,25 @@ class CLOBExecutor:
         order_ids = [oid for oid in order_ids if oid]
         if not order_ids:
             return 0
-        count = len(order_ids)
-
-        self._init_clob_client()
-        if not self._clob_client:
-            return 0
-
-        try:
-            from py_clob_client_v2 import OrderPayload
-
-            try:
-                self._clob_client.cancel_orders(order_ids)
-            except Exception:
-                for oid in order_ids:
-                    self._clob_client.cancel_order(OrderPayload(orderID=oid))
-            logger.warning(f"🧹 Cancelled {count} live CLOB order(s) during reconciliation")
-            return count
-        except Exception as e:
-            logger.warning(f"Failed to cancel live CLOB orders during reconciliation: {e}")
-            return 0
+        return len(self._cancel_remote_ids(order_ids))
 
     def _init_clob_client(self):
+        if self.dry_run:
+            return
         if self._clob_client is not None:
             return
         if not self.private_key:
             return
         try:
-            from py_clob_client_v2 import ClobClient
+            from py_clob_client_v2 import ClobClient, ApiCreds
 
-            # Use create_or_derive_api_key to ensure L2 auth is available
-            _l1 = ClobClient(host=self.clob_url, chain_id=137, key=self.private_key)
-            creds = _l1.create_or_derive_api_key()
+            if self.api_key and self.api_secret and self.api_passphrase:
+                creds = ApiCreds(api_key=self.api_key, api_secret=self.api_secret,
+                                 api_passphrase=self.api_passphrase)
+            else:
+                # Derivation is read-only; provisioning new keys is an explicit setup task.
+                _l1 = ClobClient(host=self.clob_url, chain_id=137, key=self.private_key)
+                creds = _l1.derive_api_key()
 
             self._clob_client = ClobClient(
                 host=self.clob_url,
@@ -427,7 +522,9 @@ class CLOBExecutor:
             logger.error(f"Failed to init CLOB client: {e}")
 
     def _sync_clob_balance(self):
-        """Notify CLOB to refresh on-chain token/pUSD balances, fixing 'not enough balance/allowance' errors."""
+        """Notify CLOB to refresh on-chain token/pUSD balances."""
+        if self.dry_run:
+            return
         try:
             from py_clob_client_v2 import BalanceAllowanceParams, AssetType
             from .position_manager import STATE_FILE
@@ -456,176 +553,212 @@ class CLOBExecutor:
             logger.warning(f"CLOB balance sync failed (non-fatal): {e}")
 
     def fetch_market_meta(self, condition_id: str) -> dict:
-        """Fetch tick_size and neg_risk for a market (cached)."""
-        if condition_id in self._market_meta:
+        """Fetch authoritative live specs; fail closed rather than invent defaults."""
+        # Live ticks can change; do not trust an indefinitely cached risk specification.
+        if self.dry_run and condition_id in self._market_meta:
             return self._market_meta[condition_id]
 
+        if self.dry_run:
+            return {"tick_size": "0.01", "neg_risk": False, "min_order_size": 5}
         self._init_clob_client()
         if not self._clob_client:
-            return {"tick_size": "0.01", "neg_risk": False, "min_order_size": 5}
+            raise ValueError("market_specs_unavailable")
 
         try:
             meta = self._clob_client.get_market(condition_id)
             result = {
-                "tick_size": str(meta.get("minimum_tick_size", "0.01")),
-                "neg_risk": bool(meta.get("neg_risk", False)),
-                "min_order_size": float(meta.get("min_order_size", 5)),
+                "tick_size": str(meta["minimum_tick_size"]),
+                "neg_risk": bool(meta["neg_risk"]),
+                "min_order_size": float(meta.get("minimum_order_size", meta.get("min_order_size"))),
             }
             self._market_meta[condition_id] = result
             return result
         except Exception as e:
-            logger.warning(f"Could not fetch market meta for {condition_id}: {e}, using defaults")
-            return {"tick_size": "0.01", "neg_risk": False, "min_order_size": 5}
+            raise ValueError("market_specs_unavailable") from e
 
-    def _snap_price(self, price: float, tick_size: str) -> float:
-        """Snap price to valid tick size increment."""
-        tick = float(tick_size)
-        snapped = round(round(price / tick) * tick, 4)
-        return max(tick, min(1 - tick, snapped))
+    def _snap_price(self, price: float, tick_size: str, side: OrderSide = OrderSide.BUY) -> float:
+        """Never worsen a limit: BUY rounds down, SELL rounds up; no clamping."""
+        p, tick = Decimal(str(price)), Decimal(str(tick_size))
+        side = OrderSide(side)
+        if not p.is_finite() or not tick.is_finite() or not 0 < tick < 1 or not 0 < p < 1:
+            raise ValueError("invalid_price_or_tick")
+        rounding = ROUND_FLOOR if side == OrderSide.BUY else ROUND_CEILING
+        snapped = (p / tick).to_integral_value(rounding=rounding) * tick
+        if not tick <= snapped <= 1 - tick:
+            raise ValueError("price_outside_tick_bounds")
+        return float(snapped)
+
+    def prepare_order(
+        self, token_id: str, side: OrderSide, price: float, size: float,
+        condition_id: str = "", *, market_meta: dict | None = None,
+    ) -> dict:
+        """Return exact order specs for risk preflight; raises ValueError if unsafe.
+
+        No signing/cancellation/balance calls. Live callers must provide a condition
+        ID or authoritative market_meta. Size is floored, NEVER raised to minima.
+        Run risk validation on returned price/size before place_order; execution
+        repeats these checks. Optional market_meta makes this a pure offline check.
+        """
+        side = OrderSide(side)
+        if not token_id:
+            raise ValueError("missing_token_id")
+        if market_meta is None:
+            if condition_id:
+                market_meta = self.fetch_market_meta(condition_id)
+            elif self.dry_run:
+                market_meta = {"tick_size": "0.01", "neg_risk": False, "min_order_size": 5}
+            else:
+                raise ValueError("market_specs_required")
+        try:
+            price = self._snap_price(price, market_meta["tick_size"], side)
+            amount = Decimal(str(size))
+            minimum = Decimal(str(market_meta["min_order_size"]))
+            if not amount.is_finite() or not minimum.is_finite() or amount <= 0 or minimum <= 0:
+                raise ValueError("invalid_size")
+            amount = amount.quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
+            if amount < minimum:
+                raise ValueError("below_min_order_size")
+            cost = amount * Decimal(str(price))
+            if side == OrderSide.BUY:
+                if cost < 1:
+                    raise ValueError("below_min_order_notional")
+                if cost > Decimal(str(self.max_position_usdc)):
+                    raise ValueError("position_cap")
+            return {"token_id": token_id, "side": side, "price": price,
+                    "size": float(amount), "tick_size": str(market_meta["tick_size"]),
+                    "neg_risk": bool(market_meta["neg_risk"])}
+        except (InvalidOperation, KeyError, TypeError) as exc:
+            raise ValueError("invalid_market_specs") from exc
+
+    def _send_order(self, order_args, options):
+        """Last boundary before SDK signing AND posting; safe even if called directly."""
+        if self.dry_run:
+            raise RuntimeError("dry_run forbids signing/posting orders")
+        if not self._clob_client:
+            raise RuntimeError("CLOB client unavailable")
+        return self._clob_client.create_and_post_order(order_args, options)
 
     def place_order(
-        self,
-        token_id: str,
-        side: OrderSide,
-        price: float,
-        size: float,
+        self, token_id: str, side: OrderSide, price: float, size: float,
         condition_id: str = "",
     ) -> Order:
-        """Place a limit order on the CLOB.
-
-        Args:
-            token_id: YES or NO token ID to trade
-            side: BUY or SELL
-            price: Limit price (0-1)
-            size: Number of shares
-            condition_id: Market condition ID (needed for tick_size/neg_risk)
-
-        Returns:
-            Order object
-        """
-        order_id = str(uuid.uuid4())[:8]
-        order = Order(
-            order_id=order_id,
-            token_id=token_id,
-            side=side,
-            price=price,
-            size=size,
-            dry_run=self.dry_run,
-        )
-
-        if self.dry_run:
-            order.status = OrderStatus.OPEN
-            self._orders[order_id] = order
-            logger.info(
-                f"[DRY RUN] {side.value} {size:.2f} shares @ ${price:.3f} "
-                f"token={token_id[:12]}..."
-            )
-            return order
-
-        self._init_clob_client()
-        if not self._clob_client:
-            order.status = OrderStatus.FAILED
-            return order
-
+        order = Order("", token_id, side, price, size, dry_run=self.dry_run)
         try:
-            from py_clob_client_v2 import OrderArgs, PartialCreateOrderOptions, Side
-
-            # Get tick_size, neg_risk, min_order_size
-            meta = self.fetch_market_meta(condition_id) if condition_id else {"tick_size": "0.01", "neg_risk": False, "min_order_size": 5}
-            snapped_price = self._snap_price(price, meta["tick_size"])
-
-            # Enforce market minimum order size (shares)
-            min_size = meta.get("min_order_size", 5)
-            if round(size, 2) < min_size:
-                min_cost = min_size * snapped_price
-                if min_cost <= self.max_position_usdc:
-                    # Bump up to minimum — still within per-position cap
-                    logger.info(f"📐 Bumping {size:.2f}→{min_size} shares (min order, cost ${min_cost:.2f})")
-                    size = float(min_size)
-                    order.size = size  # reflect actual executed size
-                else:
-                    logger.warning(f"⏭️  Order skipped: min order ${min_cost:.2f} > cap ${self.max_position_usdc:.2f}")
-                    order.status = OrderStatus.FAILED
-                    return order
-
-            # Enforce Polymarket minimum order amount ($1 USDC for BUY orders)
-            # Even if shares >= min_size, cost = shares × price must be >= $1
-            MIN_ORDER_USDC = 1.0
-            if side == OrderSide.BUY:
-                order_cost = size * snapped_price
-                if order_cost < MIN_ORDER_USDC:
-                    # Bump shares up so cost hits $1
-                    size_needed = MIN_ORDER_USDC / snapped_price if snapped_price > 0 else size
-                    size_needed = math.ceil(size_needed * 100) / 100  # round up to 2dp
-                    bumped_cost = size_needed * snapped_price
-                    if bumped_cost <= self.max_position_usdc:
-                        logger.info(
-                            f"📐 Bumping {size:.2f}→{size_needed} shares "
-                            f"(min $1 USDC order, cost ${bumped_cost:.2f})"
-                        )
-                        size = size_needed
-                        order.size = size
-                    else:
-                        logger.warning(
-                            f"⏭️  Order skipped: min $1 cost ${bumped_cost:.2f} > cap ${self.max_position_usdc:.2f}"
-                        )
-                        order.status = OrderStatus.FAILED
-                        return order
-
-            # Cancel any existing open orders for this token before placing new one
-            # Prevents duplicate orders from piling up and freezing collateral
-            self._cancel_existing_orders(token_id)
-
-            # Pre-flight balance/allowance check (avoid API rejection)
-            if not self.has_sufficient_balance(side=side, price=snapped_price, size=size, token_id=token_id):
-                order.status = OrderStatus.FAILED
+            spec = self.prepare_order(token_id, side, price, size, condition_id)
+            order.side, order.price, order.size = spec["side"], spec["price"], spec["size"]
+            if self.dry_run:
+                order.order_id = "dry-run-" + str(uuid.uuid4())
+                order.status = OrderStatus.OPEN
+                self._orders[order.order_id] = order
                 return order
-
-            # For SELL orders: floor to 2dp to avoid exceeding CLOB balance
-            # (on-chain balance may be e.g. 4.9999 shares, round() gives 5.0 > CLOB limit)
-            # For BUY orders: round() is safe (we're spending USDC, not tokens)
-            if side == OrderSide.SELL:
-                safe_size = math.floor(size * 100) / 100
-            else:
-                safe_size = round(size, 2)
-            order_args = OrderArgs(
-                token_id=token_id,
-                price=snapped_price,
-                size=safe_size,
-                side=Side.BUY if side == OrderSide.BUY else Side.SELL,
-            )
-            options = PartialCreateOrderOptions(
-                tick_size=meta["tick_size"],
-                neg_risk=meta["neg_risk"],
-            )
-
-            result = self._clob_client.create_and_post_order(order_args, options)
-
-            order.order_id = result.get("orderID", order_id)
-            order.status = OrderStatus.OPEN
+            self._init_clob_client()
+            if not self._clob_client:
+                raise ValueError("client_unavailable")
+            self._require_no_existing_orders(token_id)
+            if not self.has_sufficient_balance(order.side, order.price, order.size, token_id):
+                raise ValueError("insufficient_balance")
+            from py_clob_client_v2 import OrderArgs, PartialCreateOrderOptions, Side
+            args = OrderArgs(token_id=token_id, price=order.price, size=order.size,
+                             side=Side.BUY if order.side == OrderSide.BUY else Side.SELL)
+            options = PartialCreateOrderOptions(tick_size=spec["tick_size"], neg_risk=spec["neg_risk"])
+            order.submission_state = "unknown"  # set before crossing the posting boundary
+            result = self._send_order(args, options)
+            if not isinstance(result, dict):
+                raise ValueError("order_acknowledgement_missing")
+            remote_status = str(result.get("status") or result.get("state") or "").upper()
+            if result.get("success") is False or result.get("errorMsg") or remote_status in {"FAILED", "REJECTED"}:
+                order.submission_state = "rejected"
+                raise ValueError("order_rejected")
+            remote_id = result.get("orderID") or result.get("id")
+            if not isinstance(remote_id, str) or not remote_id.strip():
+                raise ValueError("order_acknowledgement_missing")
+            order.order_id = remote_id
+            order.submission_state = "accepted"
+            self._apply_order_update(order, result)
+            if order.filled_size > 0:
+                order.filled_avg_price = 0.0  # POST acknowledgement isn't settlement evidence
             self._orders[order.order_id] = order
-
-            logger.info(
-                f"✅ {side.value} {size:.2f} @ ${snapped_price:.3f} "
-                f"— order_id={order.order_id}"
-            )
-        except Exception as e:
-            order.status = OrderStatus.FAILED
-            logger.error(f"❌ Order failed: {e}")
-
+        except Exception as exc:
+            order.status = (OrderStatus.FAILED if order.submission_state in {"not_submitted", "rejected"}
+                            else OrderStatus.PENDING)
+            msg = str(exc).lower()
+            order.error_reason = "allowance" if "allowance" in msg and "not enough" in msg else str(exc)
+            logger.error("Order failed: %s", exc)
         return order
+
+    def _apply_order_update(self, order: Order, data: dict) -> None:
+        """Parse cumulative fills, never confuse the limit price with execution VWAP.
+
+        A zero average means unknown, not a free fill. Consumers must defer fill
+        accounting until a confirmed cumulative average is supplied by the venue.
+        Missing fields preserve prior data; increased quantity without an average
+        invalidates the old average. MATCHED alone does not invent filled shares.
+        """
+        raw = str(data.get("status") or data.get("state") or data.get("orderStatus") or "").upper()
+        statuses = {"LIVE": OrderStatus.OPEN, "OPEN": OrderStatus.OPEN,
+                    "PENDING": OrderStatus.PENDING, "DELAYED": OrderStatus.PENDING,
+                    "UNMATCHED": OrderStatus.OPEN, "PARTIALLY_FILLED": OrderStatus.PARTIALLY_FILLED,
+                    "FILLED": OrderStatus.FILLED, "MATCHED": OrderStatus.FILLED,
+                    "CANCELLED": OrderStatus.CANCELLED, "CANCELED": OrderStatus.CANCELLED,
+                    "FAILED": OrderStatus.FAILED, "REJECTED": OrderStatus.FAILED}
+        previous_size = order.filled_size
+        quantity = None
+        for key in ("size_matched", "filled_size", "filledSize", "matchedSize", "sizeFilled"):
+            if key in data and data[key] is not None:
+                try:
+                    if not isinstance(data[key], bool):
+                        quantity = float(data[key])
+                except (TypeError, ValueError, OverflowError):
+                    pass
+                break
+        if quantity is not None and math.isfinite(quantity) and previous_size <= quantity <= order.size + 1e-9:
+            order.filled_size = max(previous_size, min(quantity, order.size))
+        else:
+            quantity = None
+        order.fill_quantity_known = quantity is not None
+        if order.filled_size > previous_size:
+            order.filled_avg_price = 0.0
+        for key in ("avg_fill_price", "avgFillPrice", "avgPrice", "filled_avg_price"):
+            if key not in data:
+                continue
+            try:
+                avg = float(data[key])
+                if math.isfinite(avg) and 0 < avg < 1 and quantity == order.filled_size and quantity > 0:
+                    order.filled_avg_price = avg
+            except (TypeError, ValueError):
+                pass
+            break
+        status = statuses.get(raw, order.status)
+        if order.status in (OrderStatus.CANCELLED, OrderStatus.FAILED):
+            status = order.status  # A stale poll must not resurrect a terminal order.
+        if status == OrderStatus.CANCELLED and not order.fill_quantity_known:
+            status = OrderStatus.PENDING  # removal label without final quantity is not reconciled
+        if status not in (OrderStatus.CANCELLED, OrderStatus.FAILED):
+            if order.filled_size >= order.size and order.size > 0:
+                status = OrderStatus.FILLED
+            elif order.filled_size > 0:
+                status = OrderStatus.PARTIALLY_FILLED
+            elif status == OrderStatus.FILLED:
+                status = OrderStatus.PENDING  # terminal label without matched quantity is ambiguous
+        order.status = status
 
     def refresh_order_status(self, order: Order) -> Order:
         """Refresh order status from CLOB and update filled info."""
         if self.dry_run:
+            if not order.is_active:
+                return order
             order.status = OrderStatus.FILLED
             order.filled_size = order.size
+            order.fill_quantity_known = True
             order.filled_avg_price = order.price
             self._orders[order.order_id] = order
             return order
 
         self._init_clob_client()
         if not self._clob_client:
+            return order
+
+        if not order.order_id:
             return order
 
         try:
@@ -642,40 +775,16 @@ class CLOBExecutor:
             if not isinstance(data, dict):
                 return order
 
-            status_raw = str(
-                data.get("status")
-                or data.get("state")
-                or data.get("orderStatus")
-                or ""
-            ).upper()
-            if "PART" in status_raw:
-                order.status = OrderStatus.PARTIALLY_FILLED
-            elif "FILL" in status_raw:
-                order.status = OrderStatus.FILLED
-            elif "OPEN" in status_raw or "LIVE" in status_raw:
-                order.status = OrderStatus.OPEN
-            elif "CANCEL" in status_raw:
-                order.status = OrderStatus.CANCELLED
-            elif "FAIL" in status_raw or "REJECT" in status_raw:
-                order.status = OrderStatus.FAILED
-
-            filled_size = (
-                data.get("filled_size")
-                or data.get("filledSize")
-                or data.get("matchedSize")
-                or data.get("sizeFilled")
-                or 0
-            )
-            order.filled_size = self._parse_amount(filled_size)
-
-            avg_price = (
-                data.get("avg_fill_price")
-                or data.get("avgFillPrice")
-                or data.get("avgPrice")
-                or data.get("price")
-                or 0
-            )
-            order.filled_avg_price = self._parse_amount(avg_price)
+            self._apply_order_update(order, data)
+            if order.filled_size > 0:
+                from .fill_ledger import hydrate_order_fill
+                evidence = hydrate_order_fill(self._clob_client, order.order_id, data,
+                                              order.side, order.token_id, order.filled_size)
+                if evidence and evidence["confirmed"]:
+                    order.filled_avg_price = evidence["filled_avg_price"]
+                    order.fill_evidence = evidence
+                else:
+                    order.filled_avg_price = 0.0  # unmatched/unsettled evidence is not booked
 
             self._orders[order.order_id] = order
         except Exception as e:
@@ -684,12 +793,14 @@ class CLOBExecutor:
         return order
 
     def cancel_order(self, order_id: str) -> bool:
-        """Cancel an open order."""
-        order = self._orders.get(order_id)
-        if not order or not order.is_active:
+        """Cancel a remote ID, including orders recovered after a restart."""
+        if not isinstance(order_id, str) or not order_id.strip():
             return False
+        order = self._orders.get(order_id)
 
         if self.dry_run:
+            if not order or not order.is_active:
+                return False
             order.status = OrderStatus.CANCELLED
             logger.info(f"[DRY RUN] Cancelled {order_id}")
             return True
@@ -698,16 +809,7 @@ class CLOBExecutor:
         if not self._clob_client:
             return False
 
-        try:
-            from py_clob_client_v2 import OrderPayload
-
-            self._clob_client.cancel_order(OrderPayload(orderID=order_id))
-            order.status = OrderStatus.CANCELLED
-            logger.info(f"✅ Cancelled {order_id}")
-            return True
-        except Exception as e:
-            logger.error(f"❌ Cancel failed: {e}")
-            return False
+        return order_id in self._cancel_remote_ids([order_id])
 
     def cancel_all(self) -> int:
         """Cancel all open orders."""
@@ -723,17 +825,7 @@ class CLOBExecutor:
         if not self._clob_client:
             return 0
 
-        try:
-            count = self.cancel_all_live_orders()
-            if count == 0:
-                self._clob_client.cancel_all()
-            for o in self._orders.values():
-                if o.is_active:
-                    o.status = OrderStatus.CANCELLED
-            return count
-        except Exception as e:
-            logger.error(f"❌ Cancel all failed: {e}")
-            return 0
+        return self.cancel_all_live_orders()
 
     def get_open_orders(self) -> list[Order]:
         return [o for o in self._orders.values() if o.is_active]
