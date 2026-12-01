@@ -108,7 +108,7 @@ def _date(value) -> float | None:
 
 class NewsFeed:
     RSS_FEEDS = [
-        "https://feeds.reuters.com/Reuters/worldNews",
+        "https://www.theguardian.com/world/rss",
         "https://rss.nytimes.com/services/xml/rss/nyt/World.xml",
         "https://feeds.bbci.co.uk/news/world/rss.xml",
     ]
@@ -147,7 +147,8 @@ class NewsFeed:
         self._request_status[url] = reason
         # Do not log URLs: custom endpoints can contain credentials or query keys.
         kind = "news" if url in self.RSS_FEEDS else "model"
-        logger.warning("Prediction upstream kind=%s reason=%s", kind, reason)
+        source = f"rss_{self.RSS_FEEDS.index(url)}" if kind == "news" else "configured_model"
+        logger.warning("Prediction upstream kind=%s source=%s reason=%s", kind, source, reason)
 
     async def _get_http(self):
         if self._http is None or self._http.is_closed:

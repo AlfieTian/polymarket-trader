@@ -537,6 +537,17 @@ class Trader:
             for item in remote:
                 if item.get("asset") not in tracked:
                     self._mark_unreconciled("untracked_wallet_position", token_id=item.get("asset"))
+            # A complete successful inventory resolves transport failure only.
+            # Unknown holdings and accounting quarantines remain untouched.
+            resolved = [e for e in self._unreconciled if e.get("kind") == "wallet_inventory_unavailable"]
+            if resolved:
+                path = self._state_dir / "reconciliation_resolutions.json"
+                records = json.loads(path.read_text()) if path.exists() else []
+                records.append({"events": resolved, "timestamp": time.time(),
+                                "source": "data_api_v2_complete_inventory"})
+                _atomic_write_json(path, records)
+                self._unreconciled = [e for e in self._unreconciled if e not in resolved]
+                _atomic_write_json(self._unreconciled_file, self._unreconciled)
         except Exception:
             self._mark_unreconciled("wallet_inventory_unavailable")
 

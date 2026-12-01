@@ -8,6 +8,7 @@ Automatically switches between mock and live mode based on credentials.
 import asyncio
 import json
 import logging
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -192,6 +193,12 @@ class PolymarketClient:
                 resp.raise_for_status()
                 return resp.json()
             except (httpx.HTTPStatusError, httpx.RequestError) as e:
+                # Retired endpoints and other permanent client errors cannot heal
+                # with retries. Only timeout/rate-limit 4xx are transient.
+                if isinstance(e, httpx.HTTPStatusError):
+                    status = e.response.status_code
+                    if status < 500 and status not in (408, 429):
+                        raise
                 logger.warning(f"Request failed (attempt {attempt + 1}/3): {e}")
                 if attempt < 2:
                     await asyncio.sleep(2 ** attempt)
@@ -415,27 +422,94 @@ class PolymarketClient:
 
     DATA_API = "https://data-api.polymarket.com"
 
-    async def get_wallet_positions(self, wallet_address: str) -> list[dict]:
-        """Fetch all positions for a wallet from Polymarket data API.
+    DATA_API_MAX_PAGES = 1000  # Fail closed on an endlessly advancing bad cursor.
 
-        Returns list of dicts with keys like:
-            asset, conditionId, size, avgPrice, market (slug), side, etc.
+    @staticmethod
+    def _normalize_wallet_position(item: dict) -> dict:
+        """Preserve v2 fields while exposing the legacy inventory vocabulary."""
+        if not isinstance(item, dict):
+            raise ValueError("Invalid Data API position row")
+        for key in ("token_id", "condition_id", "proxy_wallet"):
+            if not isinstance(item.get(key), str) or not item[key].strip():
+                raise ValueError(f"Invalid Data API position {key}")
+        size = item.get("current_size")
+        if (isinstance(size, bool) or not isinstance(size, (int, float))
+                or not math.isfinite(size) or size < 0):
+            raise ValueError("Invalid Data API position current_size")
+        aliases = {
+            "asset": "token_id", "size": "current_size",
+            "proxyWallet": "proxy_wallet", "conditionId": "condition_id",
+            "avgPrice": "avg_price", "curPrice": "current_price",
+            "initialValue": "entry_cost_usdc", "currentValue": "current_value",
+            "cashPnl": "unrealized_pnl", "percentPnl": "percent_pnl",
+            "realizedPnl": "realized_pnl", "percentRealizedPnl": "percent_realized_pnl",
+            "totalBought": "total_size", "negativeRisk": "negative_risk",
+            "eventId": "event_id", "eventSlug": "event_slug",
+            "outcomeIndex": "outcome_index", "oppositeOutcome": "opposite_outcome",
+            "oppositeAsset": "opposite_token_id", "endDate": "end_date",
+        }
+        result = dict(item)
+        for legacy, current in aliases.items():
+            if current in item:
+                result[legacy] = item[current]
+        return result
+
+    async def get_wallet_positions(self, wallet_address: str) -> list[dict]:
+        """Read all servable held inventory, or raise (never partial/false empty).
+
+        Contract: https://data-api.polymarket.com/v2/openapi.json
+        OPEN includes redeemable winners and mergeable pairs. Explicitly union
+        REDEEMABLE and REDEEMABLE_LOST to include still-held losing tokens too.
+        Include archived markets and dust; inactive markets remain excluded by
+        the upstream API, so this is not a substitute for on-chain balances.
+        Snake-case fields are retained, with v1 aliases for existing callers.
         """
         if self.mock:
             return []
+        if not isinstance(wallet_address, str) or not wallet_address.strip():
+            raise ValueError("Wallet address is required")
 
-        try:
-            data = await self._get_json(
-                f"{self.DATA_API}/positions",
-                params={"user": wallet_address.lower()},
-            )
-            if not isinstance(data, list):
-                return []
-            # Filter to positions with non-zero size
-            return [p for p in data if float(p.get("size", 0)) > 0]
-        except Exception as e:
-            logger.warning(f"Failed to fetch wallet positions from data API: {e}")
-            return []
+        positions = {}
+        for status in ("OPEN", "REDEEMABLE", "REDEEMABLE_LOST"):
+            params = {
+                "user": wallet_address.lower(), "status": status, "limit": 500,
+                "filter_type": "TOKENS", "filter_amount": 0,
+                "include_archived": "true",
+            }
+            seen_cursors = set()
+            for _ in range(self.DATA_API_MAX_PAGES):
+                payload = await self._get_json(
+                    f"{self.DATA_API}/v2/positions", params=dict(params),
+                )
+                if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                    raise ValueError("Invalid Data API positions data envelope")
+                pagination = payload.get("pagination")
+                if (not isinstance(pagination, dict)
+                        or "next_cursor" not in pagination
+                        or type(pagination.get("has_more")) is not bool):
+                    raise ValueError("Invalid Data API positions pagination")
+                cursor = pagination["next_cursor"]
+                if cursor is not None and (not isinstance(cursor, str) or not cursor.strip()):
+                    raise ValueError("Invalid Data API positions cursor")
+                if pagination["has_more"] != (cursor is not None):
+                    raise ValueError("Inconsistent Data API positions pagination")
+                if cursor is not None and cursor in seen_cursors:
+                    raise ValueError("Repeated Data API positions cursor")
+                for item in payload["data"]:
+                    position = self._normalize_wallet_position(item)
+                    if position["proxy_wallet"].lower() != wallet_address.lower():
+                        raise ValueError("Data API returned another wallet's position")
+                    if position["size"] > 0:
+                        # Status queries overlap; never double-count token balances.
+                        key = (position["proxy_wallet"].lower(), position["asset"])
+                        positions[key] = position
+                if cursor is None:
+                    break
+                seen_cursors.add(cursor)
+                params["cursor"] = cursor
+            else:
+                raise ValueError("Data API positions page limit exceeded")
+        return list(positions.values())
 
     async def get_market_by_condition(self, condition_id: str) -> Market | None:
         """Fetch a market by its condition ID via Gamma API.

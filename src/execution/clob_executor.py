@@ -262,11 +262,12 @@ class CLOBExecutor:
         try:
             usdc_e_raw = self._usdc_e_contract.functions.balanceOf(wallet).call()
             usdc_e_balance = usdc_e_raw / 1e6
-            if usdc_e_balance > 0.01:
+            if usdc_e_balance > 0.01 and usdc_e_raw != getattr(self, '_last_legacy_balance_warned', None):
                 logger.warning(
                     f"⚠️  ${usdc_e_balance:.4f} legacy USDC.e detected — not spendable "
                     f"on the v2 CLOB. Migrate it to pUSD to make it usable."
                 )
+            self._last_legacy_balance_warned = usdc_e_raw
         except Exception as e:
             logger.debug("USDC.e (informational) balance check failed (%s)", type(e).__name__)
 
